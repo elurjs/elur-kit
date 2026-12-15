@@ -70,7 +70,11 @@ export async function doCheck(options: CliOptions): Promise<number> {
   console.log("\nValidating actions...");
   try {
     const actions = await scanActions(options.appDir);
-    console.log(`✓ ${actions.size} action(s) discovered`);
+    const actionCount = Object.values(actions).reduce(
+      (sum, pageActions) => sum + Object.keys(pageActions).length,
+      0,
+    );
+    console.log(`✓ ${actionCount} action(s) discovered`);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error(formatError(
@@ -165,42 +169,22 @@ export async function doDoctor(options: CliOptions): Promise<number> {
   }
 
   // Check 4: elur.config.ts exists (optional)
-  const preferredPaths = ["elur.config.ts", "elur.config.js", "elur.config.mjs"];
-  const legacyPaths = ["elur.config.ts", "elur.config.js", "elur.config.mjs"];
-  let configFound = false;
+  const configPaths = ["elur.config.ts", "elur.config.js", "elur.config.mjs"];
   let foundName: string | undefined;
-  let isLegacy = false;
-  for (const p of preferredPaths) {
+  for (const p of configPaths) {
     try {
       await access(join(options.root, p));
-      configFound = true;
       foundName = p;
       break;
     } catch {
       // continue
     }
   }
-  if (!configFound) {
-    for (const p of legacyPaths) {
-      try {
-        await access(join(options.root, p));
-        configFound = true;
-        foundName = p;
-        isLegacy = true;
-        break;
-      } catch {
-        // continue
-      }
-    }
-  }
-  if (configFound && foundName) {
+  if (foundName) {
     results.push({
       name: "Config file",
-      status: isLegacy ? "warn" : "ok",
-      message: `Found ${foundName}${isLegacy ? " (legacy, rename to elur.config.* )" : ""}`,
-      suggestion: isLegacy
-        ? `Rename ${foundName} to elur.config.${foundName.split(".").slice(1).join(".")} (deprecated name)`
-        : undefined,
+      status: "ok",
+      message: `Found ${foundName}`,
     });
   } else {
     results.push({
@@ -214,17 +198,17 @@ export async function doDoctor(options: CliOptions): Promise<number> {
   // Check 5: TypeScript config exists
   results.push(await checkExists("tsconfig.json", join(options.root, "tsconfig.json"), "Create a tsconfig.json for TypeScript support", "warn"));
 
-  // Check 6: Node.js version
+  // Check 6: Node.js version (matches package.json engines >= 20.19.0)
   const nodeVersion = process.versions.node;
-  const major = parseInt(nodeVersion.split(".")[0]!, 10);
-  if (major >= 18) {
+  const [major = 0, minor = 0] = nodeVersion.split(".").map((n) => parseInt(n, 10));
+  if (major > 20 || (major === 20 && minor >= 19)) {
     results.push({ name: "Node.js version", status: "ok", message: `v${nodeVersion}` });
   } else {
     results.push({
       name: "Node.js version",
       status: "error",
-      message: `v${nodeVersion} (requires >= 18)`,
-      suggestion: "Upgrade Node.js to v18 or later",
+      message: `v${nodeVersion} (requires >= 20.19.0)`,
+      suggestion: "Upgrade Node.js to v20.19.0 or later",
     });
   }
 

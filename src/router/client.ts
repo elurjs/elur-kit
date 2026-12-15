@@ -211,8 +211,7 @@ async function fetchPayload(
 async function fetchFromRenderEndpoint(pathname: string, search: string, signal?: AbortSignal): Promise<RenderPayload | undefined> {
   const url = new URL("/__elur-js/render", location.origin);
   url.searchParams.set("page", pathname);
-  const current = new URL(location.href);
-  url.searchParams.set("search", search || current.search);
+  if (search) url.searchParams.set("search", search);
 
   let response: Response;
   try {
@@ -277,7 +276,7 @@ async function fetchFromHtml(pathname: string, search: string, signal?: AbortSig
   for (const tag of linkTags) {
     // Skip if already in the current document head
     const href = tag.getAttribute("href");
-    if (href && document.head.querySelector(`link[href="${href}"]`)) continue;
+    if (href && document.head.querySelector(`link[href="${cssEscape(href)}"]`)) continue;
     head += tag.outerHTML;
   }
 
@@ -365,7 +364,7 @@ export function hoistStyles(container: ParentNode): void {
     const href = link.getAttribute("href");
     if (!href) continue;
     // Already in <head>?
-    const existing = document.head.querySelector(`link[rel="stylesheet"][href="${href}"]`);
+    const existing = document.head.querySelector(`link[rel="stylesheet"][href="${cssEscape(href)}"]`);
     if (existing) {
       link.remove();
       continue;
@@ -447,22 +446,25 @@ function moveFocusToContent(): void {
  */
 function updateCanonicalUrl(pathname: string, search: string): void {
   const fullUrl = location.origin + pathname + (search || "");
-  // Update or create canonical link.
+  // Respect explicit page-managed canonical / og:url emitted by mergeHead().
   let canonical = document.querySelector<HTMLLinkElement>('link[rel="canonical"]');
   if (!canonical) {
     canonical = document.createElement("link");
     canonical.rel = "canonical";
     document.head.appendChild(canonical);
+    canonical.href = fullUrl;
+  } else if (!canonical.hasAttribute("data-elur-head")) {
+    canonical.href = fullUrl;
   }
-  canonical.href = fullUrl;
-  // Update og:url meta.
   let ogUrl = document.querySelector<HTMLMetaElement>('meta[property="og:url"]');
   if (!ogUrl) {
     ogUrl = document.createElement("meta");
     ogUrl.setAttribute("property", "og:url");
     document.head.appendChild(ogUrl);
+    ogUrl.content = fullUrl;
+  } else if (!ogUrl.hasAttribute("data-elur-head")) {
+    ogUrl.content = fullUrl;
   }
-  ogUrl.content = fullUrl;
 }
 
 // --- Element persistence (data-elur-persist) ---
@@ -705,11 +707,14 @@ export async function navigateTo(pathname: string, search = "", push = true): Pr
     throw err;
   }
 
-  // If a newer navigation started while we were fetching, bail out silently.
+  // If a newer navigation started while we were fetching, bail out silently
+  // without clobbering the newer navigation's in-flight slot.
   if (inFlightNavigation && inFlightNavigation.controller !== controller) {
-    if (controller.signal.aborted) return false;
+    return false;
   }
-  inFlightNavigation = null;
+  if (inFlightNavigation?.controller === controller) {
+    inFlightNavigation = null;
+  }
 
   if (!result) {
     dispatchNavigateEvent("elur:navigate-error", { ...detailBase, fromCache: false });
@@ -732,7 +737,6 @@ export async function navigateTo(pathname: string, search = "", push = true): Pr
     );
   }
 
-  const current = new URL(location.href);
   const doSwap = async () => {
     // Save scroll positions of scrollable elements (e.g. sidebar) before swap
     const scrollables: { el: Element; top: number }[] = [];
@@ -795,14 +799,16 @@ export async function navigateTo(pathname: string, search = "", push = true): Pr
       document.cookie = payload.clearActionErrorCookie;
     }
     if (push) {
-      history.pushState({ n: pathname, scroll: 0 }, "", pathname + (search || current.search));
+      history.pushState({ n: pathname, scroll: 0 }, "", pathname + search);
     }
     const savedScroll = push ? 0 : (history.state?.scroll ?? 0);
     window.scrollTo(0, savedScroll);
 
     // Restore scroll positions of preserved elements
     for (const s of scrollables) {
-      const newEl = app.querySelector(`[data-scroll-preserve="${s.el.getAttribute("data-scroll-preserve")}"]`);
+      const key = s.el.getAttribute("data-scroll-preserve");
+      if (!key) continue;
+      const newEl = app.querySelector(`[data-scroll-preserve="${cssEscape(key)}"]`);
       if (newEl) newEl.scrollTop = s.top;
     }
 
@@ -898,52 +904,63 @@ function setupLinkPrefetch(): void {
     };
   };
 
-  const observeLink = (link: HTMLAnchorElement) => {
+  const observeViewportLink = (link: HTMLAnchorElement) => {
     if (observedLinks.has(link)) return;
     if (!isInternalLink(link) || link.hasAttribute("data-no-prefetch")) return;
+    if (link.dataset.prefetch !== "viewport" || !("IntersectionObserver" in window)) return;
     observedLinks.add(link);
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const info = linkInfo(entry.target as HTMLAnchorElement);
+          if (info) void prefetch(info.path, info.search);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "200px", threshold: 0 },
+    );
+    observer.observe(link);
+  };
 
-    // Interaction prefetch (default): hover, focus or pointerdown. The
-    // pointerdown listener is the "tap" strategy — it starts the fetch
-    // earlier than the click on touch devices.
-    const onInteract = () => {
-      const info = linkInfo(link);
-      if (info) void prefetch(info.path, info.search, { force: link.dataset.prefetch === "always" });
-    };
-    link.addEventListener("pointerenter", onInteract, { once: true });
-    link.addEventListener("focus", onInteract, { once: true });
-    link.addEventListener("pointerdown", onInteract, { once: true });
+  // Document-level delegation avoids attaching 3 listeners per <a> and avoids
+  // rescanning the entire document on every DOM mutation inside islands.
+  const onInteract = (event: Event) => {
+    const target = event.target as Element | null;
+    const link = target?.closest?.("a[href]") as HTMLAnchorElement | null;
+    if (!link || !isInternalLink(link) || link.hasAttribute("data-no-prefetch")) return;
+    const info = linkInfo(link);
+    if (info) void prefetch(info.path, info.search, { force: link.dataset.prefetch === "always" });
+  };
+  document.addEventListener("pointerenter", onInteract, true);
+  document.addEventListener("focusin", onInteract);
+  document.addEventListener("pointerdown", onInteract);
 
-    // Opt-in viewport prefetch via data-prefetch="viewport".
-    if (link.dataset.prefetch === "viewport" && "IntersectionObserver" in window) {
-      const observer = new IntersectionObserver(
-        (entries) => {
-          for (const entry of entries) {
-            if (!entry.isIntersecting) continue;
-            const info = linkInfo(entry.target as HTMLAnchorElement);
-            if (info) void prefetch(info.path, info.search);
-            observer.disconnect();
-          }
-        },
-        { rootMargin: "200px", threshold: 0 },
-      );
-      observer.observe(link);
+  const observeViewportLinks = (root: ParentNode = document) => {
+    if ((root as Element).tagName === "A") {
+      observeViewportLink(root as HTMLAnchorElement);
+      return;
     }
+    const links = root.querySelectorAll<HTMLAnchorElement>('a[href][data-prefetch="viewport"]');
+    for (const link of links) observeViewportLink(link);
   };
 
-  const observeLinks = () => {
-    const links = document.querySelectorAll<HTMLAnchorElement>("a[href]");
-    for (const link of links) observeLink(link);
-  };
+  observeViewportLinks();
 
-  observeLinks();
-
-  // Re-scan when the DOM changes (e.g. after SPA navigation).
-  const mutationObserver = new MutationObserver(() => observeLinks());
-  mutationObserver.observe(document.body, { childList: true, subtree: true });
+  // Only inspect newly added nodes for opt-in viewport prefetch links.
+  if (typeof MutationObserver !== "undefined" && document.body) {
+    const mutationObserver = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        for (const node of m.addedNodes) {
+          if (node.nodeType === 1) observeViewportLinks(node as Element);
+        }
+      }
+    });
+    mutationObserver.observe(document.body, { childList: true, subtree: true });
+  }
 
   // Re-scan after each SPA navigation.
-  document.addEventListener("elur:rendered", observeLinks);
+  document.addEventListener("elur:rendered", () => observeViewportLinks());
 }
 
 // --- Loading indicator (opt-in) ---

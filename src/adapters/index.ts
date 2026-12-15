@@ -50,6 +50,12 @@ export interface AdapterOptions {
    * unconditional single client entry (pre-0%-JS behavior).
    */
   js?: "modern" | "legacy";
+  /** Security headers configuration baked into the adapter handler. */
+  securityHeaders?: import("../config/index.js").SecurityHeadersConfig | false;
+  /** CSRF / origin / body-limit options for server actions. */
+  actionSecurity?: import("../action/server.js").ActionSecurityOptions;
+  /** Node.js runtime version for serverless adapters (default: "nodejs22.x"). */
+  runtime?: string;
 }
 
 /**

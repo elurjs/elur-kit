@@ -65,8 +65,16 @@ export function createFsCacheAdapter(options: FsCacheAdapterOptions): CacheAdapt
   const inFlight = new Map<string, Promise<CacheEntry | null>>();
 
   // Tag index: maps tag -> set of cache keys.
-  // Persisted to a JSON file for cross-process visibility.
+  // Persisted to a JSON file for cross-process visibility, serialized within
+  // the process so concurrent writes never suffer lost updates.
   const tagIndexPath = join(cacheDir, "_tag-index.json");
+  let tagIndexLock: Promise<void> = Promise.resolve();
+
+  function withTagIndexLock<T>(fn: () => Promise<T>): Promise<T> {
+    const next = tagIndexLock.then(fn, fn);
+    tagIndexLock = next.then(() => undefined, () => undefined);
+    return next;
+  }
 
   async function loadTagIndex(): Promise<Record<string, string[]>> {
     try {
@@ -139,14 +147,17 @@ export function createFsCacheAdapter(options: FsCacheAdapterOptions): CacheAdapt
       await rm(tmp, { force: true });
     }
 
-    // Update tag index.
+    // Update tag index atomically under the per-adapter lock.
     if (opts.tags && opts.tags.length > 0) {
-      const index = await loadTagIndex();
-      for (const tag of opts.tags) {
-        if (!index[tag]) index[tag] = [];
-        if (!index[tag].includes(key)) index[tag].push(key);
-      }
-      await saveTagIndex(index);
+      const tagsToAdd = opts.tags;
+      await withTagIndexLock(async () => {
+        const index = await loadTagIndex();
+        for (const tag of tagsToAdd) {
+          if (!index[tag]) index[tag] = [];
+          if (!index[tag].includes(key)) index[tag].push(key);
+        }
+        await saveTagIndex(index);
+      });
     }
 
     // Periodic cleanup.
@@ -159,17 +170,19 @@ export function createFsCacheAdapter(options: FsCacheAdapterOptions): CacheAdapt
 
   async function invalidateTags(tags: readonly string[]): Promise<void> {
     if (tags.length === 0) return;
-    const index = await loadTagIndex();
-    const keysToDelete = new Set<string>();
-    for (const tag of tags) {
-      const keys = index[tag];
-      if (keys) {
-        for (const key of keys) keysToDelete.add(key);
-        delete index[tag];
+    await withTagIndexLock(async () => {
+      const index = await loadTagIndex();
+      const keysToDelete = new Set<string>();
+      for (const tag of tags) {
+        const keys = index[tag];
+        if (keys) {
+          for (const key of keys) keysToDelete.add(key);
+          delete index[tag];
+        }
       }
-    }
-    await Promise.all([...keysToDelete].map((key) => del(key)));
-    await saveTagIndex(index);
+      await Promise.all([...keysToDelete].map((key) => del(key)));
+      await saveTagIndex(index);
+    });
   }
 
   let lastCleanup = 0;
@@ -234,6 +247,9 @@ export function createFsCacheAdapter(options: FsCacheAdapterOptions): CacheAdapt
  * @param revalidate The revalidation function (called if stale or missing).
  * @returns The cache entry (fresh or stale), or null if missing.
  */
+// Per-adapter single-flight map for background SWR revalidations.
+const swrInFlightByAdapter = new WeakMap<CacheAdapter, Map<string, Promise<void>>>();
+
 export async function getWithSWR(
   adapter: CacheAdapter,
   key: string,
@@ -250,23 +266,32 @@ export async function getWithSWR(
   const isStale = ageMs >= entry.revalidate * 1000;
 
   if (isStale) {
-    // Serve stale, revalidate in background (fire-and-forget).
-    revalidate().then(
-      (fresh) => {
-        if (fresh) {
-          adapter.set(key, fresh, {
-            revalidate: entry.revalidate,
-            tags: entry.tags,
-            version: entry.version,
-          }).catch((err) => {
-            console.error("[elur-kit] background cache write failed:", err);
-          });
-        }
-      },
-      (err) => {
-        console.error("[elur-kit] background revalidation failed:", err);
-      },
-    );
+    let map = swrInFlightByAdapter.get(adapter);
+    if (!map) {
+      map = new Map();
+      swrInFlightByAdapter.set(adapter, map);
+    }
+    if (!map.has(key)) {
+      const bg = revalidate().then(
+        (fresh) => {
+          if (fresh) {
+            return adapter.set(key, fresh, {
+              revalidate: entry.revalidate,
+              tags: entry.tags,
+              version: entry.version,
+            }).catch((err) => {
+              console.error("[elur-kit] background cache write failed:", err);
+            });
+          }
+        },
+        (err) => {
+          console.error("[elur-kit] background revalidation failed:", err);
+        },
+      ).finally(() => {
+        map!.delete(key);
+      });
+      map.set(key, bg);
+    }
     return { entry, stale: true };
   }
 

@@ -71,11 +71,6 @@ export default defineConfig({
                     "@elurjs/core": "ElurJS",
                     "vite": "Vite",
                 },
-                // Vite 8 deprecates inlineDynamicImports in favor of
-                // codeSplitting:false, but codeSplitting:false does not support
-                // multiple entry points. Keep inlineDynamicImports until the
-                // upstream API supports multi-entry single-chunk output.
-                inlineDynamicImports: false,
             },
         },
     },

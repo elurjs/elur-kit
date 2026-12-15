@@ -21,6 +21,10 @@ export interface RenderPageOptions {
   actions?: Record<string, string[]>;
   /** Current request, used to hydrate data loaders that need cookies/headers. */
   request?: Request;
+  /** Per-request locals populated by middleware. */
+  locals?: Record<string, unknown>;
+  /** Error object passed to `500.page.ts` via `props.error`. */
+  error?: unknown;
 }
 
 export interface RenderPageResult {
@@ -85,7 +89,7 @@ export function collectShellExtras(
 }
 
 export async function renderPage(options: RenderPageOptions): Promise<RenderPageResult> {
-  const { route, params = {}, searchParams = new URLSearchParams(), config, importer = defaultImport, actions, request } = options;
+  const { route, params = {}, searchParams = new URLSearchParams(), config, importer = defaultImport, actions, request, locals, error } = options;
 
   const pageModule = await importer(route.pagePath) as {
     default: (props: PageProps<unknown>) => ElurTemplate;
@@ -107,7 +111,7 @@ export async function renderPage(options: RenderPageOptions): Promise<RenderPage
     };
     if (mod.load) {
       try {
-        data = await mod.load({ params, searchParams, request });
+        data = await mod.load({ params, searchParams, request, locals });
       } catch (err) {
         if (err instanceof Response) {
           thrown.response = err;
@@ -156,6 +160,7 @@ export async function renderPage(options: RenderPageOptions): Promise<RenderPage
     params,
     searchParams,
     form,
+    ...(error !== undefined ? { error } : {}),
   };
 
   const layoutModules = await Promise.all(
@@ -168,7 +173,7 @@ export async function renderPage(options: RenderPageOptions): Promise<RenderPage
       const mod = (await importer(dataPath)) as { load?: PageDataLoad };
       if (mod.load) {
         try {
-          return await mod.load({ params, searchParams, request });
+          return await mod.load({ params, searchParams, request, locals });
         } catch (err) {
           if (err instanceof Response) {
             thrown.response = err;
@@ -218,7 +223,7 @@ export async function renderPage(options: RenderPageOptions): Promise<RenderPage
   // field in the page loader data > `metadata` field in layout loader data.
   let metadata: PageMetadata | undefined;
   if (typeof generateMetadata === "function") {
-    metadata = await generateMetadata({ params, searchParams, request, data });
+    metadata = await generateMetadata({ params, searchParams, request, locals, data });
   }
   if (!metadata) {
     metadata = extractMetadata(data) ?? extractMetadataFromList(layoutDataList);
@@ -317,6 +322,7 @@ export async function renderErrorPage(
       config: options.config,
       actions: options.actions,
       importer: options.importer,
+      error: options.error,
     });
     return { html, status: options.status };
   } catch (err) {

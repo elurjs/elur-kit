@@ -1,5 +1,6 @@
+import { existsSync } from "node:fs";
 import { mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { build } from "vite";
 import { scanRoutes } from "../router/route-scanner.js";
 import type { Adapter } from "./index.js";
@@ -65,8 +66,8 @@ export const netlifyAdapter: Adapter = {
         rollupOptions: {
           external: [],
           output: {
-            inlineDynamicImports: true,
-          },
+            codeSplitting: false,
+          } as Record<string, unknown>,
         },
       },
     });
@@ -81,19 +82,24 @@ export const netlifyAdapter: Adapter = {
       // If the file is already named __elur-js-kit.mjs, nothing to do.
     }
 
-    // Write Netlify redirects config.
-    await writeFile(
-      join(root, "netlify.toml"),
-      `[build]
+    // Write Netlify redirects config only when the project doesn't already
+    // ship a custom `netlify.toml`, using the actual configured publish dir.
+    const tomlPath = join(root, "netlify.toml");
+    if (!existsSync(tomlPath)) {
+      const publishDir = relative(root, outDir).split("\\").join("/") || "dist";
+      await writeFile(
+        tomlPath,
+        `[build]
   command = "elur-kit build"
-  publish = "dist"
+  publish = ${JSON.stringify(publishDir)}
 
 [[redirects]]
   from = "/*"
   to = "/.netlify/functions/__elur-js-kit"
   status = 200
 `,
-      "utf8",
-    );
+        "utf8",
+      );
+    }
   },
 };

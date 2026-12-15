@@ -1,5 +1,6 @@
+import { randomBytes } from "node:crypto";
 import { matchRoute, matchApiRoute } from "../ssr/match.js";
-import { handleActionRequest, type ActionResolver } from "../action/server.js";
+import { handleActionRequest, type ActionResolver, type ActionSecurityOptions } from "../action/server.js";
 import { renderPage, renderErrorPage } from "../ssr/render.js";
 import { renderPageBody, RouteNotFoundError } from "../ssr/stream.js";
 import { actionNames } from "../action/scan.js";
@@ -54,6 +55,8 @@ export interface WebHandlerOptions {
   renderEndpoint?: boolean;
   /** Security headers config (runtime-security §14). `false` disables. */
   securityHeaders?: SecurityHeadersConfig | false;
+  /** CSRF / origin / body-limit policy applied to server actions. */
+  actionSecurity?: ActionSecurityOptions;
   /** Minimum log level for the per-request structured logger. */
   logLevel?: LogLevel;
   /**
@@ -190,10 +193,58 @@ export function createWebHandler(
 
   const actionResolver = createActionResolver();
 
+  async function runMiddlewareForPath(
+    request: Request,
+    targetPath: string,
+    logger: StructuredLogger,
+  ): Promise<
+    | { kind: "response"; response: Response }
+    | { kind: "continue"; request: Request; locals?: Record<string, unknown> }
+  > {
+    const middleware = options.middleware;
+    if (!middleware || !matchesMiddleware(targetPath, middleware.config)) {
+      return { kind: "continue", request };
+    }
+    let mwResult;
+    try {
+      mwResult = await runMiddleware(middleware, request);
+    } catch (err) {
+      logger.error("[elur-kit] middleware error", {
+        path: targetPath,
+        error: errorMessage(err),
+        stack: errorStack(err),
+      });
+      return {
+        kind: "response",
+        response: publicErrorResponse(err, { includeDetail: noCache }),
+      };
+    }
+    if (mwResult.kind === "response") {
+      return { kind: "response", response: mwResult.response };
+    }
+    let nextRequest = request;
+    if (mwResult.headers) {
+      const merged = new Headers(request.headers);
+      for (const [key, value] of Object.entries(mwResult.headers)) {
+        merged.set(key, value);
+      }
+      nextRequest = new Request(request, { headers: merged });
+    }
+    return { kind: "continue", request: nextRequest, locals: mwResult.locals };
+  }
+
   async function handleActions(request: Request, logger: StructuredLogger): Promise<Response> {
     const stopTimer = logger.startTimer("action", "Server action");
     try {
-      return await handleActionRequest(request, actionResolver);
+      return await handleActionRequest(request, actionResolver, {
+        ...options.actionSecurity,
+        beforeExecute: async ({ page }) => {
+          const targetPath = page ?? "/__elur-js/actions";
+          const mw = await runMiddlewareForPath(request, targetPath, logger);
+          if (mw.kind === "response") return mw.response;
+          return { locals: mw.locals };
+        },
+      });
     } catch (err) {
       logger.error("[elur-kit] action error", {
         path: new URL(request.url).pathname,
@@ -211,6 +262,11 @@ export function createWebHandler(
     const page = url.searchParams.get("page") ?? "/";
     const search = url.searchParams.get("search") ?? "";
     const wantsJson = (request.headers.get("Accept") ?? "").includes("application/json");
+    // Enforce user middleware against the target page pathname so
+    // `/__elur-js/render?page=/protected` can never bypass auth middleware.
+    const mw = await runMiddlewareForPath(request, page, logger);
+    if (mw.kind === "response") return mw.response;
+    const effectiveRequest = mw.request;
     const stopTimer = logger.startTimer("render-endpoint", "SPA render endpoint");
     try {
       const result = await renderPageBody({
@@ -219,7 +275,8 @@ export function createWebHandler(
         searchParams: new URLSearchParams(search),
         config: renderConfig,
         actions: publicActions,
-        request,
+        request: effectiveRequest,
+        locals: mw.locals,
         importer: options.importer,
       });
       // A thrown Response from a loader is a first-class response (A-22).
@@ -309,6 +366,7 @@ export function createWebHandler(
   }
 
   async function handleStatic(pathname: string, request: Request): Promise<Response | null> {
+    if (!options.staticRoot) return null;
     const response = await serveStaticFile(options.staticRoot, pathname, request);
     if (response && noCache) {
       const ct = response.headers.get("Content-Type") ?? "";
@@ -350,7 +408,15 @@ export function createWebHandler(
     return response;
   }
 
-  async function handleDynamicRender(request: Request, pathname: string, logger: StructuredLogger): Promise<Response> {
+  // Single-flight map deduplicating concurrent background SWR revalidations.
+  const swrInFlight = new Map<string, Promise<void>>();
+
+  async function handleDynamicRender(
+    request: Request,
+    pathname: string,
+    logger: StructuredLogger,
+    middlewareLocals?: Record<string, unknown>,
+  ): Promise<Response> {
     const match = matchRoute(pathname, routes.pages);
     if (!match) {
       const errorResult = await renderErrorPage({
@@ -382,7 +448,9 @@ export function createWebHandler(
           actions: publicActions,
           importer: options.importer,
           request,
+          locals: middlewareLocals,
           signal: request.signal,
+          includeErrorDetail: noCache,
         });
       } catch (err) {
         // A thrown Response from a loader is a first-class response (A-22).
@@ -409,11 +477,14 @@ export function createWebHandler(
     }
 
     // ISR cache (only when caching is enabled and the request is cacheable —
-    // no cookies, no authorization header). Pages are stored in the cache
-    // adapter under cacheKey(pathname); the same key scheme is used by
-    // path-based invalidation (connectCacheAdapter).
+    // no cookies, no authorization header). Pages without query strings use
+    // cacheKey(pathname) so path-based invalidation matches; pages with query
+    // strings include the query string so /search?q=a and /search?q=b never collide.
     const cacheable = !noCache && cacheAdapter && isCacheable(request);
-    const pageCacheKey = cacheable ? cacheKey(pathname) : undefined;
+    const rawSearch = new URL(request.url).search;
+    const pageCacheKey = cacheable
+      ? (rawSearch ? cacheKey(pathname, rawSearch) : cacheKey(pathname))
+      : undefined;
 
     const renderAndStore = async (): Promise<Response> => {
       const result = await renderPage({
@@ -423,6 +494,7 @@ export function createWebHandler(
         config: renderConfig,
         actions: publicActions,
         request,
+        locals: middlewareLocals,
         importer: options.importer,
       });
 
@@ -432,7 +504,7 @@ export function createWebHandler(
         return result.response;
       }
 
-      if (cacheable && cacheAdapter && pageCacheKey && isResultCacheable(result, request)) {
+      if (cacheable && cacheAdapter && pageCacheKey && isResultCacheable(result, request, defaultRevalidate)) {
         const revalidateSeconds = result.revalidate ?? defaultRevalidate ?? 0;
         if (revalidateSeconds > 0) {
           await cacheAdapter.set(
@@ -443,22 +515,34 @@ export function createWebHandler(
         }
       }
 
-      return htmlResponse(result.html);
+      return htmlResponse(
+        result.html,
+        200,
+        result.clearActionErrorCookie ? { "Set-Cookie": result.clearActionErrorCookie } : undefined,
+      );
     };
 
     if (cacheable && cacheAdapter && pageCacheKey) {
       const cached = await cacheAdapter.get(pageCacheKey);
       if (cached) {
         if (Date.now() - cached.generatedAt >= cached.revalidate * 1000) {
-          // Stale-while-revalidate: serve the stale entry immediately and
-          // refresh it in the background.
-          renderAndStore().catch((err) => {
-            logger.error("[elur-kit] background cache revalidation failed", {
-              path: pathname,
-              error: errorMessage(err),
-              stack: errorStack(err),
+          // Stale-while-revalidate with single-flight deduplication so a burst
+          // of stale hits triggers only one background revalidation.
+          if (!swrInFlight.has(pageCacheKey)) {
+            const reval = renderAndStore().then(
+              () => undefined,
+              (err) => {
+                logger.error("[elur-kit] background cache revalidation failed", {
+                  path: pathname,
+                  error: errorMessage(err),
+                  stack: errorStack(err),
+                });
+              },
+            ).finally(() => {
+              swrInFlight.delete(pageCacheKey);
             });
-          });
+            swrInFlight.set(pageCacheKey, reval);
+          }
         }
         return htmlResponse(cached.html);
       }
@@ -524,11 +608,16 @@ export function createWebHandler(
     const originalPathname = url.pathname;
     const isHttps = url.protocol === "https:";
 
-    // Determine security headers (rebuild if nonce is needed).
+    // Determine security headers (generate a per-request nonce when CSP uses one).
     // HSTS is only applied under HTTPS; other headers apply always.
+    const needsNonce =
+      securityHeadersConfig !== false &&
+      typeof securityHeadersConfig.contentSecurityPolicy === "string" &&
+      /\bnonce\b/.test(securityHeadersConfig.contentSecurityPolicy);
+    const nonce = needsNonce ? randomBytes(16).toString("base64") : undefined;
     const secHeaders = securityHeadersConfig === false
       ? {}
-      : buildSecurityHeaders(securityHeadersConfig, isHttps);
+      : buildSecurityHeaders(securityHeadersConfig, isHttps, nonce);
 
     // 0. Redirects, evaluated before any routing.
     if (redirectRules.length > 0) {
@@ -560,43 +649,16 @@ export function createWebHandler(
       return finalizeResponse(response, logger, secHeaders, routeHeaders);
     }
 
-    // User middleware (src/middleware.ts) runs after redirects/rewrites and
-    // the internal endpoints, before routing — same semantics as the legacy
-    // createSsrServer pipeline. A returned Response short-circuits (through
-    // finalizeResponse so security/observability headers still apply);
-    // next({ headers }) merges into the downstream request and
-    // next({ locals }) is exposed to API routes.
-    let middlewareLocals: Record<string, unknown> | undefined;
-    const middleware = options.middleware;
-    if (middleware && matchesMiddleware(pathname, middleware.config)) {
-      let mwResult;
-      try {
-        mwResult = await runMiddleware(middleware, request);
-      } catch (err) {
-        logger.error("[elur-kit] middleware error", {
-          path: pathname,
-          error: errorMessage(err),
-          stack: errorStack(err),
-        });
-        return finalizeResponse(
-          publicErrorResponse(err, { includeDetail: noCache }),
-          logger,
-          secHeaders,
-          routeHeaders,
-        );
-      }
-      if (mwResult.kind === "response") {
-        return finalizeResponse(mwResult.response, logger, secHeaders, routeHeaders);
-      }
-      middlewareLocals = mwResult.locals;
-      if (mwResult.headers) {
-        const merged = new Headers(request.headers);
-        for (const [key, value] of Object.entries(mwResult.headers)) {
-          merged.set(key, value);
-        }
-        request = new Request(request, { headers: merged });
-      }
+    // User middleware (src/middleware.ts) runs before API/static/SSR routing.
+    // Internal endpoints (/__elur-js/render and /__elur-js/actions) also invoke
+    // `runMiddlewareForPath` against their target page pathname so protected
+    // routes cannot be bypassed.
+    const mw = await runMiddlewareForPath(request, pathname, logger);
+    if (mw.kind === "response") {
+      return finalizeResponse(mw.response, logger, secHeaders, routeHeaders);
     }
+    request = mw.request;
+    const middlewareLocals = mw.locals;
 
     // 3. API routes.
     const apiResponse = await handleApiRoute(request, pathname, logger, middlewareLocals);
@@ -607,7 +669,7 @@ export function createWebHandler(
     if (staticResponse) return finalizeResponse(staticResponse, logger, secHeaders, routeHeaders);
 
     // 5. Dynamic SSR rendering.
-    const dynamicResponse = await handleDynamicRender(request, pathname, logger);
+    const dynamicResponse = await handleDynamicRender(request, pathname, logger, middlewareLocals);
     return finalizeResponse(dynamicResponse, logger, secHeaders, routeHeaders);
   };
 }
@@ -652,6 +714,7 @@ function isCacheable(request: Request): boolean {
 function isResultCacheable(
   result: { revalidate?: number; html: string; cachePolicy?: CachePolicy },
   request: Request,
+  defaultRevalidate?: number,
 ): boolean {
   // If the HTML contains action error markers, it's personalized.
   if (result.html.includes("__elur_js_action_error")) return false;
@@ -659,8 +722,11 @@ function isResultCacheable(
   if (result.cachePolicy) {
     return shouldCachePublic(result.cachePolicy, request);
   }
-  // Fallback: cacheable only if revalidate > 0 and request is clean.
-  if (!result.revalidate || result.revalidate <= 0) return false;
+  // Fallback: cacheable when the effective TTL (page `revalidate` export or
+  // the deployment-wide `cache.defaultRevalidate`) is positive and the
+  // request carries no personalization headers.
+  const effectiveRevalidate = result.revalidate ?? defaultRevalidate ?? 0;
+  if (effectiveRevalidate <= 0) return false;
   if (request.headers.get("Cookie")) return false;
   if (request.headers.get("Authorization")) return false;
   return true;

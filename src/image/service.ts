@@ -466,7 +466,9 @@ export async function processImageBatch(
         return;
       }
 
-      const task = (async () => {
+      // Schedule work lazily inside the concurrency pool so at most
+      // `concurrency` sharp jobs run simultaneously.
+      const task = pool.run(async () => {
         try {
           const buffer = await sharp(sourceBuffer)
             .resize({ width, withoutEnlargement: true })
@@ -487,10 +489,10 @@ export async function processImageBatch(
           size: (await stat(variantAbsPath)).size,
         });
         count++;
-      })().finally(() => inFlight.delete(key));
+      }).finally(() => inFlight.delete(key));
 
       inFlight.set(key, task);
-      await pool.run(() => task);
+      await task;
     };
 
     const tasks: Promise<void>[] = [];

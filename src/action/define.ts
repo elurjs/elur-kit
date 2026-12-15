@@ -36,10 +36,10 @@ export interface DefineActionOptions<TInput> {
   invalidatePaths?: string[];
 }
 
-/** A validator that has a `.parse()` method (Zod-compatible) or is a function. */
-export interface ActionInputValidator<T> {
-  parse(input: unknown): T;
-}
+/** A validator that has a `.parse()` method (Zod-compatible) or is a plain function. */
+export type ActionInputValidator<T> =
+  | { parse(input: unknown): T }
+  | ((input: unknown) => T);
 
 /** Context passed to a defined action. */
 export interface ActionContext {
@@ -104,10 +104,21 @@ export function defineAction<TInput = unknown, TOutput = unknown>(
   const invalidateTags = options.invalidateTags ?? [];
   const invalidatePaths = options.invalidatePaths ?? [];
 
-  // Track in-flight calls for concurrency control.
-  let latestController: InstanceType<typeof AbortControllerCtor> | null = null;
-  const queue: Array<() => void> = [];
-  let running = 0;
+  // Track in-flight calls per client scope so concurrent users never abort
+  // or block each other on a shared server process.
+  const latestControllers = new Map<string, InstanceType<typeof AbortControllerCtor>>();
+  const queues = new Map<string, { running: number; waiters: Array<() => void> }>();
+  const idempotencyCache = new Map<string, { promise: Promise<TOutput | ActionFailure<TOutput>>; expiresAt: number }>();
+
+  function scopeKey(ctx: ActionContext): string {
+    const auth = ctx.request.headers.get("authorization");
+    if (auth) return `auth:${auth}`;
+    const cookie = ctx.request.headers.get("cookie");
+    if (cookie) return `cookie:${cookie}`;
+    const forwarded = ctx.request.headers.get("x-forwarded-for");
+    if (forwarded) return `ip:${forwarded}`;
+    return "__default__";
+  }
 
   async function run(
     input: TInput,
@@ -116,7 +127,9 @@ export function defineAction<TInput = unknown, TOutput = unknown>(
     // Validate input if a validator is configured.
     if (options.input) {
       try {
-        const validated = options.input.parse(input);
+        const validated = typeof options.input === "function"
+          ? options.input(input)
+          : options.input.parse(input);
         input = validated;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -128,33 +141,74 @@ export function defineAction<TInput = unknown, TOutput = unknown>(
     return handler(input, ctx);
   }
 
-  const fn = async (input: TInput, ctx: ActionContext): Promise<TOutput | ActionFailure<TOutput>> => {
+  const execute = async (input: TInput, ctx: ActionContext): Promise<TOutput | ActionFailure<TOutput>> => {
+    const key = scopeKey(ctx);
     if (concurrency === "latest") {
-      // Cancel any previous in-flight call.
-      if (latestController) latestController.abort();
-      latestController = new AbortControllerCtor();
+      // Cancel any previous in-flight call for the same client scope.
+      const prev = latestControllers.get(key);
+      if (prev) prev.abort();
+      const controller = new AbortControllerCtor();
+      latestControllers.set(key, controller);
       // Combine the request signal with our cancellation signal.
-      const combinedSignal = combineSignals(ctx.signal, latestController.signal);
-      return run(input, { ...ctx, signal: combinedSignal });
+      const combinedSignal = combineSignals(ctx.signal, controller.signal);
+      try {
+        return await run(input, { ...ctx, signal: combinedSignal });
+      } finally {
+        if (latestControllers.get(key) === controller) {
+          latestControllers.delete(key);
+        }
+      }
     }
 
     if (concurrency === "queue") {
-      // Wait for previous calls to finish.
-      if (running > 0) {
-        await new Promise<void>((resolve) => queue.push(resolve));
+      let bucket = queues.get(key);
+      if (!bucket) {
+        bucket = { running: 0, waiters: [] };
+        queues.set(key, bucket);
       }
-      running++;
+      // Wait for previous calls in this client scope to finish.
+      if (bucket.running > 0) {
+        await new Promise<void>((resolve) => bucket!.waiters.push(resolve));
+      }
+      bucket.running++;
       try {
         return await run(input, ctx);
       } finally {
-        running--;
-        const next = queue.shift();
+        bucket.running--;
+        const next = bucket.waiters.shift();
         if (next) next();
+        else if (bucket.running === 0) queues.delete(key);
       }
     }
 
     // parallel: just run it.
     return run(input, ctx);
+  };
+
+  const fn = async (input: TInput, ctx: ActionContext): Promise<TOutput | ActionFailure<TOutput>> => {
+    if (idempotent && ctx.idempotencyKey) {
+      const cacheKey = `${scopeKey(ctx)}:${ctx.idempotencyKey}`;
+      const now = Date.now();
+      const existing = idempotencyCache.get(cacheKey);
+      if (existing && existing.expiresAt > now) {
+        return existing.promise;
+      }
+      const promise = execute(input, ctx);
+      // Evict oldest entry if cache grows beyond 500 keys.
+      if (idempotencyCache.size >= 500) {
+        const firstKey = idempotencyCache.keys().next().value;
+        if (firstKey !== undefined) idempotencyCache.delete(firstKey);
+      }
+      idempotencyCache.set(cacheKey, { promise, expiresAt: now + 60_000 });
+      promise.catch(() => {
+        // Don't cache unexpected rejections so retries can recover.
+        if (idempotencyCache.get(cacheKey)?.promise === promise) {
+          idempotencyCache.delete(cacheKey);
+        }
+      });
+      return promise;
+    }
+    return execute(input, ctx);
   };
 
   // Attach metadata.

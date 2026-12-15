@@ -24,23 +24,25 @@ export interface ParsedFrontmatter {
  * frontmatter string (without the `---` fences) and the body.
  */
 export function splitFrontmatter(source: string): { raw: string; body: string } {
-  if (!source.startsWith("---")) return { raw: "", body: source };
+  const openMatch = source.match(/^---[ \t]*\r?\n/);
+  if (!openMatch) return { raw: "", body: source };
 
-  // Find the closing `---` on its own line.
-  const rest = source.slice(3);
-  const closeMatch = rest.match(/^.*?\n---[ \t]*\r?\n?/s);
-  if (!closeMatch) return { raw: "", body: source };
+  const rest = source.slice(openMatch[0].length);
+  const closeMatch = rest.match(/(?:^|\r?\n)---[ \t]*(?:\r?\n|$)/);
+  if (!closeMatch || closeMatch.index === undefined) return { raw: "", body: source };
 
-  const raw = rest.slice(0, closeMatch.index! + closeMatch[0].length - 4).trim();
-  const body = rest.slice(closeMatch.index! + closeMatch[0].length);
+  const raw = rest.slice(0, closeMatch.index).trim();
+  const body = rest.slice(closeMatch.index + closeMatch[0].length);
   return { raw, body };
 }
+
+const FORBIDDEN_FM_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 /**
  * Parses a YAML-subset frontmatter string into a JS object.
  */
 export function parseFrontmatter(raw: string): Record<string, unknown> {
-  const result: Record<string, unknown> = {};
+  const result: Record<string, unknown> = Object.create(null);
   const lines = raw.split(/\r?\n/);
 
   let i = 0;
@@ -60,6 +62,7 @@ export function parseFrontmatter(raw: string): Record<string, unknown> {
 
     const key = kvMatch[1].trim();
     const value = kvMatch[2].trim();
+    const safeKey = !FORBIDDEN_FM_KEYS.has(key);
 
     // Block array: value is empty, next lines are indented `- item`.
     if (value === "") {
@@ -87,21 +90,52 @@ export function parseFrontmatter(raw: string): Record<string, unknown> {
         break;
       }
       if (items.length > 0) {
-        result[key] = items;
+        if (safeKey) result[key] = items;
         i = j;
       } else {
         // Empty value (null).
-        result[key] = null;
+        if (safeKey) result[key] = null;
         i++;
       }
       continue;
     }
 
-    result[key] = parseValue(value);
+    if (safeKey) result[key] = parseValue(value);
     i++;
   }
 
-  return result;
+  return { ...result };
+}
+
+function splitInlineArray(inner: string): string[] {
+  const items: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (quote) {
+      current += ch;
+      if (ch === "\\" && quote === '"' && i + 1 < inner.length) {
+        current += inner[++i];
+      } else if (ch === quote) {
+        if (quote === "'" && inner[i + 1] === "'") {
+          current += inner[++i];
+        } else {
+          quote = null;
+        }
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+    } else if (ch === ",") {
+      items.push(current.trim());
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  if (current.trim().length > 0) items.push(current.trim());
+  return items;
 }
 
 /**
@@ -113,7 +147,7 @@ function parseValue(value: string): unknown {
   if (value.startsWith("[") && value.endsWith("]")) {
     const inner = value.slice(1, -1).trim();
     if (!inner) return [];
-    return inner.split(",").map((item) => parseScalar(item.trim()));
+    return splitInlineArray(inner).map((item) => parseScalar(item));
   }
   return parseScalar(value);
 }
@@ -152,11 +186,11 @@ function parseScalar(value: string): unknown {
 }
 
 function unescapeQuoted(value: string): string {
-  return value
-    .replace(/\\n/g, "\n")
-    .replace(/\\t/g, "\t")
-    .replace(/\\"/g, '"')
-    .replace(/\\\\/g, "\\");
+  return value.replace(/\\([nt"\\])/g, (_m, ch: string) => {
+    if (ch === "n") return "\n";
+    if (ch === "t") return "\t";
+    return ch;
+  });
 }
 
 /**

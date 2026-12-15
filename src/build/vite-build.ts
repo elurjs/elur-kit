@@ -1,5 +1,6 @@
-import { mkdir, rm, rename, stat, cp, access } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { mkdir, rm, rename, stat, cp, access, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { join, resolve, dirname, relative } from "node:path";
 import { build as viteBuild, type InlineConfig, type PluginOption } from "vite";
 import { elurJsInterpolationPlugin, shouldUseLegacyInterpolation, type InterpolationMode } from "../vite/interpolation-plugin.js";
@@ -54,11 +55,86 @@ export interface ClientBuildOptions {
   interpolation?: InterpolationMode;
 }
 
+export interface ClientBuildManifest {
+  version: 1;
+  /** Resolved public URL for the client hydration entry (hashed or `?v=<hash>`). */
+  clientEntry?: string;
+  /** Resolved public URL for the split router chunk (hashed or `?v=<hash>`). */
+  routerEntry?: string;
+}
+
 export interface ClientBuildResult {
   /** Output directory (same as `outDir` input). */
   outDir: string;
   /** Number of chunks/assets emitted, if reported by Vite. */
   outputCount: number;
+  /** Resolved public URL for the built client entry (cache-busted). */
+  clientEntry?: string;
+  /** Resolved public URL for the built router chunk (cache-busted), if emitted. */
+  routerEntry?: string;
+}
+
+const CLIENT_MANIFEST_FILENAME = "client-manifest.json";
+
+function looksHashedFileName(fileName: string): boolean {
+  // Heuristic fallback for output patterns we cannot inspect (function-valued
+  // `entryFileNames`). Matches Vite-style base64url hashes after `-` or `.`
+  // (e.g. `entry-client-EMizGRwJ.js`). Requires a digit, an uppercase letter
+  // or `-`/`_` inside the stem so plain lowercase words (`vendor`, `index`)
+  // are not mistaken for content hashes.
+  const match = /[-.]([A-Za-z0-9_-]{8,})\.m?js$/.exec(fileName);
+  if (!match) return false;
+  return /[0-9A-Z_-]/.test(match[1]);
+}
+
+/**
+ * Whether a rollup output filename pattern embeds the content hash.
+ * Returns undefined when the pattern is a function or missing (unknown).
+ */
+function patternHasHashToken(pattern: unknown): boolean | undefined {
+  if (typeof pattern === "string") return pattern.includes("[hash");
+  return undefined;
+}
+
+function resolveOutputPatterns(output: unknown): { entry?: unknown } {
+  if (!output || typeof output !== "object") return {};
+  if (Array.isArray(output)) return resolveOutputPatterns(output[0]);
+  return { entry: (output as Record<string, unknown>).entryFileNames };
+}
+
+function toVersionedUrl(
+  base: string,
+  fileName: string,
+  code: string,
+  patternHashed?: boolean,
+): string {
+  const normalizedBase = base.endsWith("/") ? base : `${base}/`;
+  const cleanFile = fileName.replace(/^\/+/, "");
+  // Filenames emitted through a `[hash]` pattern are already content-addressed:
+  // appending `?v=` would be redundant. The filename heuristic covers cases
+  // where the pattern cannot be inspected (function-valued patterns).
+  if (patternHashed === true || looksHashedFileName(cleanFile)) {
+    return `${normalizedBase}${cleanFile}`;
+  }
+  const hash = createHash("sha256").update(code).digest("hex").slice(0, 8);
+  return `${normalizedBase}${cleanFile}?v=${hash}`;
+}
+
+/**
+ * Reads `_elur/client-manifest.json` from a build output directory so SSR
+ * servers (`preview`, `start`) and deployment adapters serve the exact
+ * content-hashed client entry and router URLs emitted by the last build.
+ */
+export function readClientManifest(outDir: string): ClientBuildManifest | null {
+  const manifestPath = join(outDir, "_elur", CLIENT_MANIFEST_FILENAME);
+  if (!existsSync(manifestPath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as ClientBuildManifest;
+    if (parsed && parsed.version === 1) return parsed;
+  } catch {
+    // Ignore malformed manifest and fall back to defaults.
+  }
+  return null;
 }
 
 /**
@@ -99,12 +175,46 @@ export async function buildClientBundle(options: ClientBuildOptions): Promise<Cl
 
   const result = await viteBuild(config);
   const outputs = Array.isArray(result) ? result : [result];
-  const outputCount = outputs.reduce(
-    (n, r) => n + ("output" in r ? (r.output?.length ?? 0) : 0),
-    0,
+  let outputCount = 0;
+  let clientEntry: string | undefined;
+  let routerEntry: string | undefined;
+  const resolvedBase = options.base ?? userConfig.base ?? "/_elur/";
+
+  // Determine whether entry filenames are already content-hashed by the
+  // effective rollup output pattern. A string pattern is authoritative; a
+  // missing pattern means Vite's client default (`assets/[name]-[hash].js`,
+  // hashed); a function pattern cannot be inspected and falls back to the
+  // per-file heuristic inside `toVersionedUrl`.
+  const entryPattern = resolveOutputPatterns(
+    (config.build?.rollupOptions as Record<string, unknown> | undefined)?.output,
+  ).entry;
+  const entryPatternHashed = typeof entryPattern === "string" || typeof entryPattern === "function"
+    ? patternHasHashToken(entryPattern)
+    : true;
+
+  for (const r of outputs) {
+    if (!("output" in r) || !Array.isArray(r.output)) continue;
+    outputCount += r.output.length;
+    for (const item of r.output) {
+      if (item.type !== "chunk" || !item.isEntry) continue;
+      if (item.name === "entry-client" || item.fileName.startsWith("entry-client")) {
+        clientEntry = toVersionedUrl(resolvedBase, item.fileName, item.code, entryPatternHashed);
+      } else if (item.name === "router" || item.fileName.startsWith("router")) {
+        routerEntry = toVersionedUrl(resolvedBase, item.fileName, item.code, entryPatternHashed);
+      }
+    }
+  }
+
+  const manifest: ClientBuildManifest = { version: 1, clientEntry, routerEntry };
+  await mkdir(options.outDir, { recursive: true });
+  await writeFile(
+    join(options.outDir, CLIENT_MANIFEST_FILENAME),
+    JSON.stringify(manifest, null, 2),
+    "utf8",
   );
+
   if (!quiet) console.log(`${log} ✓ ${outputCount} asset(s) emitted → ${relative(options.root, options.outDir)}`);
-  return { outDir: options.outDir, outputCount };
+  return { outDir: options.outDir, outputCount, clientEntry, routerEntry };
 }
 
 export async function loadUserConfig(path: string, _root: string): Promise<InlineConfig> {
@@ -143,7 +253,11 @@ function defaultClientConfig(defaultInputs?: Record<string, string>): InlineConf
     build: {
       rollupOptions: {
         input: defaultInputs ?? {},
-        output: { entryFileNames: "[name].js", format: "es" },
+        output: {
+          entryFileNames: "[name]-[hash].js",
+          chunkFileNames: "chunks/[name]-[hash].js",
+          format: "es",
+        },
       },
     },
   };

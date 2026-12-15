@@ -9,9 +9,13 @@ import { build, type BuildConfig } from "./build/build.js";
 import { transformProjectFiles, transformedAppDir as transformedAppDirOf } from "./build/transform-source.js";
 import { scanActions } from "./action/scan.js";
 import { scanRoutes } from "./router/route-scanner.js";
-import { incomingMessageToRequest, sendWebResponse } from "./runtime/node-http.js";
+import { incomingMessageToRequest, readNodeRequestBody, PayloadTooLargeError, sendWebResponse } from "./runtime/node-http.js";
 import { createRequestLogger, type LogLevel } from "./runtime/logger.js";
 import { loadElurConfig, type ResolvedElurConfig } from "./config/index.js";
+import { setContentRoot } from "./content/collections.js";
+import { scanIslands } from "./island/scan.js";
+import { generateClientEntry } from "./island/generate-entry.js";
+import { readClientManifest } from "./build/vite-build.js";
 import { createAppManifest, writeAppManifest, writeRouteTypes } from "./manifest/index.js";
 import { validateCapabilities } from "./runtime/capabilities.js";
 import * as out from "./cli/output.js";
@@ -309,7 +313,7 @@ function toBuildConfig(options: CliOptions): BuildConfig {
         // Whether the bundle emits the router as its own chunk — computed
         // before pages render so the shell knows to advertise router.js.
         separate: options.routerSeparate,
-        entry: "/_elur/router.js",
+        entry: options.routerEntry ?? "/_elur/router.js",
         outFile: join(dirname(options.generatedEntry), "router.ts"),
       }
       : undefined,
@@ -345,6 +349,45 @@ async function doBuild(options: CliOptions): Promise<void> {
   options.routerSeparate = await resolveRouterSeparate(options);
 
   try {
+    // 1. Scan islands and generate client entry + build the client bundle FIRST
+    // so content-hashed entry URLs (`/_elur/entry-client-<hash>.js` or
+    // `/_elur/entry-client.js?v=<hash>`) are known BEFORE rendering static HTML.
+    const discoveredIslands = options.islandsDir ? await scanIslands(options.islandsDir) : [];
+    options.hasIslands = discoveredIslands.length > 0;
+    const routerEnabled = options.resolvedConfig?.router.enabled !== false;
+    const shouldBuildClient = Boolean(options.clientConfig || options.hasIslands || routerEnabled);
+
+    if (options.generatedEntry && shouldBuildClient) {
+      await generateClientEntry({
+        islands: discoveredIslands,
+        outFile: options.generatedEntry,
+        hydrateImport: options.hydrateImport,
+        routerImport: options.routerImport,
+        router: options.resolvedConfig
+          ? {
+            enabled: options.resolvedConfig.router.enabled,
+            prefetch: options.resolvedConfig.router.prefetch,
+            morph: options.resolvedConfig.router.morph,
+            loadingIndicator: options.resolvedConfig.router.loadingIndicator,
+            separate: options.routerSeparate === true && options.resolvedConfig.js !== "legacy",
+            outFile: join(dirname(options.generatedEntry), "router.ts"),
+          }
+          : undefined,
+      });
+
+      const originalOutDir = options.outDir;
+      options.outDir = tempOutDir;
+      try {
+        phaseStart = performance.now();
+        const clientResult = await buildClient(options);
+        if (clientResult.clientEntry) options.clientEntry = clientResult.clientEntry;
+        if (clientResult.routerEntry) options.routerEntry = clientResult.routerEntry;
+        out.phase("client bundle", performance.now() - phaseStart);
+      } finally {
+        options.outDir = originalOutDir;
+      }
+    }
+
     const buildConfig = toBuildConfig(options);
     buildConfig.appDir = transformedAppDir;
     buildConfig.outDir = tempOutDir;
@@ -366,24 +409,6 @@ async function doBuild(options: CliOptions): Promise<void> {
         out.phase("manifest", performance.now() - phaseStart);
       } catch (err) {
         out.warn(`manifest generation failed: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    }
-
-    // Build the client bundle when there is something to ship: islands to
-    // hydrate, a router to run, or an explicit user config (which may bundle
-    // extra client code beyond the generated entry). Without a user config,
-    // the kit synthesizes a default one from the generated inputs.
-    const routerEnabled = options.resolvedConfig?.router.enabled !== false;
-    if (options.clientConfig || options.hasIslands || routerEnabled) {
-      // Temporarily redirect the client build to the staging directory.
-      const originalOutDir = options.outDir;
-      options.outDir = tempOutDir;
-      try {
-        phaseStart = performance.now();
-        await buildClient(options);
-        out.phase("client bundle", performance.now() - phaseStart);
-      } finally {
-        options.outDir = originalOutDir;
       }
     }
 
@@ -432,20 +457,16 @@ const DEV_WORKER_ENV = "ELUR_JS_KIT_DEV_WORKER";
 async function doDev(options: CliOptions): Promise<void> {
   await doBuild(options);
 
+  // doBuild() already ran transformProjectFiles into .elur/transformed.
   const transformedRoot = join(options.root, ".elur", "transformed");
   const transformedAppDir = transformedAppDirOf(options.root, options.appDir, options.islandsDir, transformedRoot);
-  await transformProjectFiles({
-    root: options.root,
-    appDir: options.appDir,
-    islandsDir: options.islandsDir,
-    outDir: transformedRoot,
-  });
 
   const actions = await scanActions(transformedAppDir);
   const routes = await scanRoutes(transformedAppDir);
   const middleware = await loadUserMiddleware(options.root);
-  options.routerEntry = detectRouterEntry(options);
-  const server = createServer((req, res) => handleRequest(req, res, options, actions, routes, true, middleware));
+  applyBuiltClientManifest(options);
+  const webHandler = await createServerWebHandler(options, actions, routes, true, middleware);
+  const server = createServer((req, res) => dispatchNodeRequest(req, res, webHandler, options));
 
   const shutdown = () => {
     server.close(() => process.exit(0));
@@ -611,8 +632,9 @@ async function startProductionServer(
   const actions = await scanActions(transformedAppDir);
   const routes = await scanRoutes(transformedAppDir);
   const middleware = await loadUserMiddleware(options.root);
-  options.routerEntry = detectRouterEntry(options);
-  const server = createServer((req, res) => handleRequest(req, res, options, actions, routes, false, middleware));
+  applyBuiltClientManifest(options);
+  const webHandler = await createServerWebHandler(options, actions, routes, false, middleware);
+  const server = createServer((req, res) => dispatchNodeRequest(req, res, webHandler, options));
   const usedPort = await listenWithFallback(server, options.host, options.port, {
     onFallback: (busyPort, nextPort) => out.warn(`Puerto ${busyPort} ocupado, usando ${nextPort}`),
   });
@@ -680,38 +702,38 @@ async function resolveRouterSeparate(options: CliOptions): Promise<boolean> {
  * The file check keeps `preview`/`start` consistent with whatever layout the
  * last build produced (split or legacy single-entry).
  */
-function detectRouterEntry(options: CliOptions): string | undefined {
+function applyBuiltClientManifest(options: CliOptions): void {
+  const manifest = readClientManifest(options.outDir);
+  if (manifest?.clientEntry) {
+    options.clientEntry = manifest.clientEntry;
+  }
   const rc = options.resolvedConfig;
-  if (!rc || rc.js === "legacy" || rc.router.enabled === false) return undefined;
-  return existsSync(join(options.outDir, "_elur", "router.js"))
-    ? "/_elur/router.js"
-    : undefined;
+  if (!rc || rc.js === "legacy" || rc.router.enabled === false) {
+    options.routerEntry = undefined;
+    return;
+  }
+  options.routerEntry =
+    manifest?.routerEntry ??
+    (existsSync(join(options.outDir, "_elur", "router.js")) ? "/_elur/router.js" : undefined);
 }
 
-async function buildClient(options: CliOptions): Promise<void> {
+async function buildClient(options: CliOptions) {
   // Use the programmatic Vite build API instead of spawnSync("npx", ["vite", ...]).
-  // This avoids child-process overhead, shares the module cache, and gives us
-  // structured errors instead of exit-code parsing.
   const { buildClientBundle } = await import("./build/vite-build.js");
   const clientOutDir = join(options.outDir, "_elur");
-  // The client bundle is always served from /_elur/ regardless of the
-  // project's deployment base. The deployment base is applied to page HTML,
-  // not to the internal hydration bundle path.
   const clientBase = "/_elur/";
-  // Inputs for the kit-synthesized default config (used only when the
-  // project does not ship its own vite.client.config.*).
   const defaultInputs: Record<string, string> = {
     "entry-client": options.generatedEntry,
   };
   if (options.routerSeparate) {
     defaultInputs.router = join(dirname(options.generatedEntry), "router.ts");
   }
-  await buildClientBundle({
+  return buildClientBundle({
     root: options.root,
     userConfigPath: options.clientConfig ? resolve(options.clientConfig) : undefined,
     defaultInputs,
-    appDir: join(options.root, "src", "app"),
-    islandsDir: join(options.root, "src", "islands"),
+    appDir: options.appDir,
+    islandsDir: options.islandsDir ?? join(options.root, "src", "islands"),
     outDir: clientOutDir,
     base: clientBase,
     logPrefix: "[client]",
@@ -735,23 +757,17 @@ async function loadUserMiddleware(
   }
 }
 
-async function handleRequest(
-  req: import("node:http").IncomingMessage,
-  res: import("node:http").ServerResponse,
+async function createServerWebHandler(
   options: CliOptions,
   actions: import("./action/scan.js").ActionRegistry,
   routes: import("./router/route-scanner.js").ScannedRoutes,
   noCache = false,
   middleware?: import("./middleware/index.js").LoadedMiddleware | null,
-): Promise<void> {
-  // Unified pipeline: actions, render endpoint, API routes, static files and
-  // dynamic SSR all run through `createWebHandler`, the same code used by the
-  // Node/Bun/Vercel/Netlify adapters. This eliminates the duplicated request
-  // handling that previously diverged between dev/preview/start and adapters
-  // (audit §8.1, Risk 1).
+) {
   const { createWebHandler } = await import("./runtime/handler.js");
-  const securityHeaders = (options.resolvedConfig as { security?: { headers?: unknown } } | undefined)?.security?.headers;
-  const webHandler = createWebHandler(
+  const sec = options.resolvedConfig?.security;
+  const securityHeaders = sec?.headers;
+  return createWebHandler(
     routes,
     actions,
     {
@@ -768,6 +784,13 @@ async function handleRequest(
       },
       js: options.resolvedConfig?.js,
       securityHeaders: securityHeaders === undefined ? false : (securityHeaders as never),
+      actionSecurity: sec
+        ? {
+          allowedOrigins: sec.allowedOrigins,
+          strictOrigin: sec.strictOrigin,
+          bodyLimit: sec.bodyLimit,
+        }
+        : undefined,
       logLevel: options.resolvedConfig?.logger?.level,
       cacheAdapter: options.resolvedConfig?.cache?.adapter,
       redirects: options.resolvedConfig?.redirects,
@@ -777,18 +800,34 @@ async function handleRequest(
       middleware: middleware ?? undefined,
     },
   );
+}
 
-  const body = req.method && req.method !== "GET" && req.method !== "HEAD"
-    ? await readRequestBody(req)
-    : undefined;
+async function dispatchNodeRequest(
+  req: import("node:http").IncomingMessage,
+  res: import("node:http").ServerResponse,
+  webHandler: (request: Request) => Promise<Response>,
+  options: CliOptions,
+): Promise<void> {
+  let body: Buffer | undefined;
+  if (req.method && req.method !== "GET" && req.method !== "HEAD") {
+    try {
+      body = await readNodeRequestBody(req, options.resolvedConfig?.security?.bodyLimit);
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        res.writeHead(413, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("Request body too large");
+        return;
+      }
+      res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Invalid request body");
+      return;
+    }
+  }
   const request = incomingMessageToRequest(req, body);
   let response: Response;
   try {
     response = await webHandler(request);
   } catch (err) {
-    // Last-resort failure outside the unified handler: log through the
-    // structured logger at server level (a fresh per-request logger, since
-    // the handler's own logger is unreachable here).
     createRequestLogger(request, options.resolvedConfig?.logger?.level).error("[elur-kit] request error", {
       path: new URL(request.url).pathname,
       method: request.method,
@@ -799,24 +838,11 @@ async function handleRequest(
     res.end("Internal Server Error");
     return;
   }
-  // Stream the response body to the socket: for streaming SSR responses the
-  // chunks are flushed as they are produced instead of being buffered whole.
   await sendWebResponse(res, response);
 }
 
-function readRequestBody(req: import("node:http").IncomingMessage): Promise<string> {
-  return new Promise((resolve, reject) => {
-    let body = "";
-    req.setEncoding("utf8");
-    req.on("data", (chunk) => {
-      body += chunk;
-    });
-    req.on("end", () => resolve(body));
-    req.on("error", reject);
-  });
-}
-
 async function doAdapter(options: CliOptions): Promise<void> {
+  const sec = options.resolvedConfig?.security;
   const adapterOptions = {
     root: options.root,
     appDir: options.appDir,
@@ -834,6 +860,14 @@ async function doAdapter(options: CliOptions): Promise<void> {
     streaming: options.resolvedConfig?.streaming,
     router: { enabled: options.resolvedConfig?.router.enabled ?? true },
     js: options.resolvedConfig?.js,
+    securityHeaders: (sec?.headers === undefined ? false : sec.headers) as import("./adapters/index.js").AdapterOptions["securityHeaders"],
+    actionSecurity: sec
+      ? {
+        allowedOrigins: sec.allowedOrigins,
+        strictOrigin: sec.strictOrigin,
+        bodyLimit: sec.bodyLimit,
+      }
+      : undefined,
   };
   const resolvedConfig = options.resolvedConfig as { images?: { strict?: boolean }; cache?: { defaultRevalidate?: number }; streaming?: boolean } | undefined;
   const features = {
@@ -906,6 +940,7 @@ async function applyProjectConfig(options: CliOptions, argv: string[]): Promise<
   if (options.logLevel) config.logger.level = options.logLevel;
   options.generatedEntry = resolve(config.root, ".elur/entry-client.ts");
   options.resolvedConfig = config;
+  setContentRoot(config.contentDir);
 }
 
 export async function run(argv: string[]): Promise<void> {

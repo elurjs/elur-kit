@@ -1,6 +1,6 @@
 import type { ElurTemplate } from "@elurjs/core";
 import { renderToString as renderCoreTemplate } from "@elurjs/core/server";
-import { setSSR } from "./ssr-flag";
+import { runWithSSR } from "./ssr-flag.js";
 
 // --- Build-time / server rendering ---
 //
@@ -21,12 +21,9 @@ export async function renderToString(
   factory: () => ElurTemplate,
   options: { markers?: "none" | "hydration" } = {},
 ): Promise<string> {
-  setSSR(true);
-  try {
-    return await renderCoreTemplate(factory(), {
+  return runWithSSR(() =>
+    renderCoreTemplate(factory(), {
       markers: options.markers ?? "hydration",
-    });
-  } finally {
-    setSSR(false);
-  }
+    }),
+  );
 }

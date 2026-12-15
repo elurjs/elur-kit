@@ -45,7 +45,7 @@ export function buildSecurityHeaders(
   if (merged.contentSecurityPolicy) {
     let csp = merged.contentSecurityPolicy;
     if (nonce) {
-      csp = csp.replace(/\bnonce\b/g, `'nonce-${nonce}'`);
+      csp = csp.replace(/'nonce'|\bnonce\b/g, `'nonce-${nonce}'`);
     }
     headers["Content-Security-Policy"] = csp;
   } else if (merged.frameAncestors) {

@@ -1,11 +1,69 @@
-import type { IncomingMessage, ServerResponse } from "node:http";
+import type { IncomingMessage, OutgoingHttpHeaders, ServerResponse } from "node:http";
+
+/** Thrown by {@link readNodeRequestBody} when an incoming Node body exceeds `maxBytes`. */
+export class PayloadTooLargeError extends Error {
+  readonly status = 413;
+  constructor(limit: number) {
+    super(`Request body too large (limit: ${limit} bytes)`);
+    this.name = "PayloadTooLargeError";
+  }
+}
+
+/**
+ * Reads a Node `IncomingMessage` body as a raw `Buffer` (binary-safe for
+ * `multipart/form-data` uploads), enforcing an optional byte limit to prevent
+ * memory exhaustion before downstream handlers run.
+ */
+export function readNodeRequestBody(
+  req: IncomingMessage,
+  maxBytes?: number,
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const contentLength = req.headers["content-length"];
+    if (maxBytes !== undefined && contentLength) {
+      const declared = parseInt(Array.isArray(contentLength) ? contentLength[0] : contentLength, 10);
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        req.resume();
+        reject(new PayloadTooLargeError(maxBytes));
+        return;
+      }
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    req.on("data", (chunk: Buffer | string) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.byteLength;
+      if (maxBytes !== undefined && total > maxBytes) {
+        settled = true;
+        req.resume();
+        reject(new PayloadTooLargeError(maxBytes));
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on("end", () => {
+      if (!settled) {
+        settled = true;
+        resolve(Buffer.concat(chunks, total));
+      }
+    });
+    req.on("error", (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+  });
+}
 
 // Capture the global AbortController at module load time so it's immune to
 // test frameworks that replace or delete globalThis.AbortController.
 const GlobalAbortController =
   (globalThis as { AbortController?: typeof AbortController }).AbortController ?? AbortController;
 
-export function incomingMessageToRequest(req: IncomingMessage, body?: BodyInit | null): Request {
+export function incomingMessageToRequest(req: IncomingMessage, body?: BodyInit | Buffer | null): Request {
   const headers = new Headers();
   for (let index = 0; index < req.rawHeaders.length; index += 2) {
     headers.append(req.rawHeaders[index], req.rawHeaders[index + 1]);
@@ -23,7 +81,9 @@ export function incomingMessageToRequest(req: IncomingMessage, body?: BodyInit |
     headers,
     signal: controller.signal,
   };
-  if (body !== undefined && body !== null && init.method !== "GET" && init.method !== "HEAD") init.body = body;
+  if (body !== undefined && body !== null && init.method !== "GET" && init.method !== "HEAD") {
+    init.body = body as BodyInit;
+  }
 
   return new Request(`${protocol}://${headers.get("host") ?? "localhost"}${req.url ?? "/"}`, init);
 }
@@ -38,7 +98,20 @@ export function incomingMessageToRequest(req: IncomingMessage, body?: BodyInit |
  * the client disconnects (`close` before `finish`).
  */
 export async function sendWebResponse(res: ServerResponse, response: Response): Promise<void> {
-  const headers = Object.fromEntries(response.headers.entries());
+  const headers: OutgoingHttpHeaders = {};
+  for (const [key, value] of response.headers.entries()) {
+    if (key.toLowerCase() === "set-cookie") continue;
+    headers[key] = value;
+  }
+  const setCookies = typeof response.headers.getSetCookie === "function"
+    ? response.headers.getSetCookie()
+    : [];
+  if (setCookies.length > 0) {
+    headers["set-cookie"] = setCookies;
+  } else {
+    const singleCookie = response.headers.get("set-cookie");
+    if (singleCookie) headers["set-cookie"] = singleCookie;
+  }
   if (response.body !== null) {
     // Chunk boundaries are decided as the body is read; a Content-Length
     // captured earlier would be wrong for streams. Transfer-Encoding is

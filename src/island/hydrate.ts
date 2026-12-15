@@ -1,4 +1,4 @@
-import type { ElurTemplate } from "@elurjs/core";
+import { createRoot, type ElurTemplate } from "@elurjs/core";
 import { hydrate as hydrateTemplate } from "@elurjs/core/hydrate";
 import { ISLAND_MARKER_ATTR, PERSIST_ATTR, type IslandDirective } from "./island.js";
 
@@ -137,18 +137,21 @@ async function hydrate(marker: IslandMarker, registry: IslandRegistry): Promise<
       return;
     }
 
+    // If a SPA navigation removed this marker while a lazy chunk was loading,
+    // abort silently instead of mounting into a detached DOM node and leaking
+    // reactive effects.
+    if (!marker.el.isConnected) return;
+
     const template = Component(marker.props);
     if (template === null || template === false || template === undefined) return;
     const prevDispose = (marker.el as any).__elur_js_island_dispose;
     if (typeof prevDispose === "function") prevDispose();
 
     // Islands with directive "only" or options.ssr:false have no SSR-rendered
-    // DOM inside the marker — only fallback HTML or nothing. hydrateTemplate
-    // assumes the SSR DOM is already present and walks it for hydration markers
-    // (<!--elur-N-->, data-elur-e-*). When there's nothing to walk, it silently
-    // does nothing (no contexts to match → empty loop → no mount). So we detect
-    // the absence of hydration markers and do a fresh _render mount instead.
-    const hasSSRMarkers = marker.el.innerHTML.includes("<!--elur-");
+    // DOM inside the marker — only fallback HTML or nothing. Detect both
+    // comment hydration markers (<!--elur-N-->) and element attribute/event
+    // markers (data-elur-e-*, data-elur-a-*, etc.) without serializing innerHTML.
+    const hasSSRMarkers = hasHydrationMarkers(marker.el);
     const handle = hasSSRMarkers
       ? hydrateTemplate(template, marker.el, { mismatch: "warn-remount" })
       : freshMount(template, marker.el);
@@ -181,15 +184,48 @@ function reportIslandError(marker: IslandMarker, error: unknown): void {
   }
 }
 
+function hasHydrationMarkers(root: Element): boolean {
+  const stack: Node[] = Array.from(root.childNodes);
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.nodeType === 8 && node.nodeValue?.startsWith("elur-")) {
+      return true;
+    }
+    if (node.nodeType === 1) {
+      const el = node as Element;
+      const attrs = el.attributes;
+      for (let i = 0; i < attrs.length; i++) {
+        const name = attrs[i].name;
+        if (name.startsWith("data-elur-") && name !== ISLAND_MARKER_ATTR && name !== PERSIST_ATTR) {
+          return true;
+        }
+      }
+      for (let i = el.childNodes.length - 1; i >= 0; i--) {
+        stack.push(el.childNodes[i]);
+      }
+    }
+  }
+  return false;
+}
+
 /**
- * Mounts a template fresh into a container (no hydration).
- * Used for islands with no SSR DOM (directive "only" or ssr:false) where
- * hydrateTemplate can't work — there's nothing to hydrate against.
+ * Mounts a template fresh into a container (no hydration) inside a dedicated
+ * reactive root so effects/cleanups are disposed deterministically on unmount.
  */
 function freshMount(template: ElurTemplate, container: Element): { unmount: () => void } {
   container.replaceChildren();
-  const dispose = template._render(container, null);
-  return { unmount: dispose };
+  let disposeRender: (() => void) | undefined;
+  let disposeRoot: (() => void) | undefined;
+  createRoot((dispose) => {
+    disposeRoot = dispose;
+    disposeRender = template._render(container, null);
+  });
+  return {
+    unmount() {
+      disposeRender?.();
+      disposeRoot?.();
+    },
+  };
 }
 
 /**

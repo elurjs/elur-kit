@@ -18,6 +18,8 @@ export type PageProps<TData = unknown, TLayout = unknown> = {
   searchParams: URLSearchParams;
   /** Return value of the last executed action (POST). */
   form?: unknown;
+  /** Error instance passed to `500.page.ts` when an unhandled render error occurs. */
+  error?: unknown;
 };
 
 /** Props received by a `layout.ts` component's default export. */
@@ -33,6 +35,8 @@ export interface LoadContext {
   params: RouteParams;
   searchParams: URLSearchParams;
   request?: Request;
+  /** Per-request locals populated by `src/middleware.ts`, if any. */
+  locals?: Record<string, unknown>;
 }
 
 /** Signature for `page.data.ts` / `layout.data.ts` `load` export. */

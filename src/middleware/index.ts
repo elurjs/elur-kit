@@ -17,6 +17,7 @@
 // (redirect, rewrite, 401, etc.). Return `undefined` or nothing to continue.
 // Use `next()` to pass headers to the loader.
 
+import { existsSync } from "node:fs";
 import { matchRoute } from "../ssr/match.js";
 import type { PageRoute } from "../router/route-scanner.js";
 import { importFile } from "../utils/import-module.js";
@@ -39,6 +40,8 @@ export interface MiddlewareContext {
   params?: Record<string, string | string[]>;
   /** Per-request locals (populated by middleware, available to loaders/actions). */
   locals?: Record<string, unknown>;
+  /** Register a cleanup callback that runs in `finally` after the middleware finishes. */
+  onCleanup?(fn: () => void | Promise<void>): void;
 }
 
 /** Configuration for the middleware module. */
@@ -74,6 +77,7 @@ export async function loadMiddleware(root: string): Promise<LoadedMiddleware | n
   ];
 
   for (const path of candidates) {
+    if (!existsSync(path)) continue;
     try {
       const mod = (await importFile(path)) as Record<string, unknown>;
       const handler = (mod.default ?? mod.middleware) as Middleware | undefined;
@@ -81,26 +85,10 @@ export async function loadMiddleware(root: string): Promise<LoadedMiddleware | n
       const config = (mod.config ?? {}) as MiddlewareConfig;
       return { handler, config };
     } catch (err) {
-      // Distinguish "module not found" from actual errors.
-      // If the error is a module resolution error for this specific file,
-      // it means the file doesn't exist — try the next candidate.
-      // If it's a syntax/runtime error, rethrow so the user sees it.
-      // Note: Bun's ResolveMessage is not `instanceof Error`, so match on the
-      // message property instead of relying on the class hierarchy.
       const msg =
         typeof err === "object" && err !== null && "message" in err
           ? String((err as { message: unknown }).message)
           : String(err);
-      if (
-        msg.includes("Cannot find module") ||
-        msg.includes("Cannot find package") ||
-        msg.includes("ENOENT") ||
-        msg.includes("Module not found")
-      ) {
-        // File doesn't exist — try next candidate.
-        continue;
-      }
-      // Actual error in the middleware file — rethrow (§6).
       throw new Error(`[elur-kit] Error loading middleware: ${msg}`, { cause: err });
     }
   }
@@ -161,6 +149,7 @@ export async function runMiddleware(
   let nextLocals: Record<string, unknown> | undefined;
   const cleanups: Array<() => void | Promise<void>> = [];
 
+  const locals: Record<string, unknown> = {};
   const context: MiddlewareContext = {
     next(options) {
       if (options?.headers) nextHeaders = options.headers;
@@ -168,7 +157,10 @@ export async function runMiddleware(
       if (options?.locals) nextLocals = options.locals;
     },
     params,
-    locals: {},
+    locals,
+    onCleanup(fn) {
+      cleanups.push(fn);
+    },
   };
 
   try {
@@ -178,11 +170,15 @@ export async function runMiddleware(
       return { kind: "response", response: result };
     }
 
+    const mergedLocals = nextLocals || Object.keys(locals).length > 0
+      ? { ...locals, ...nextLocals }
+      : undefined;
+
     return {
       kind: "continue",
       headers: nextHeaders,
       params: nextParams ?? params,
-      locals: nextLocals,
+      locals: mergedLocals,
     };
   } finally {
     // Run any cleanup functions (§6). Errors in cleanup are logged but

@@ -87,12 +87,13 @@ export function matchRouteHeaders(
   pathname: string,
   rules: RouteHeadersRule[],
 ): Record<string, string> | undefined {
+  let merged: Record<string, string> | undefined;
   for (const rule of rules) {
     if (matchPattern(pathname, rule.path)) {
-      return rule.headers;
+      merged = merged ? { ...merged, ...rule.headers } : { ...rule.headers };
     }
   }
-  return undefined;
+  return merged;
 }
 
 /**
@@ -110,7 +111,8 @@ function matchPattern(pathname: string, pattern: string): Record<string, string>
     const seg = patternSegments[r];
 
     if (seg === "*") {
-      // Wildcard matches everything remaining.
+      // Wildcard matches everything remaining and exposes it for `*` substitution.
+      params["*"] = requestSegments.slice(i).join("/");
       return params;
     }
 
@@ -139,10 +141,15 @@ function matchPattern(pathname: string, pattern: string): Record<string, string>
 }
 
 /**
- * Interpolates :param placeholders in a path with actual values.
+ * Interpolates :param and `*` placeholders in a path with actual values.
  */
 function interpolatePath(template: string, params: Record<string, string>): string {
-  return template.replace(/:(\w+)\*?/g, (_match, name: string) => {
+  const withParams = template.replace(/:(\w+)\*?/g, (_match, name: string) => {
     return params[name] ?? "";
   });
+  if (params["*"] !== undefined && withParams.includes("*")) {
+    const replaced = withParams.replace("*", params["*"]);
+    return replaced.length > 1 && replaced.endsWith("/") ? replaced.slice(0, -1) : replaced;
+  }
+  return withParams;
 }

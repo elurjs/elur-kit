@@ -658,7 +658,8 @@ describe("runtime: createWebHandler streaming SSR", () => {
     assert.equal(res!.status, 200, "the shell was already sent with 200");
     assert.ok(body!.includes("STREAM_LOADING"), "shell was delivered");
     assert.ok(body!.includes('role="alert"'), "the error notice replaces the boundary");
-    assert.ok(body!.includes("loader exploded"), "the error is logged to the console via a script chunk");
+    assert.ok(body!.includes("console.error("), "the error is logged to the console via a script chunk");
+    assert.ok(!body!.includes("loader exploded"), "raw internal error details are hidden in production");
   });
 });
 
@@ -753,7 +754,7 @@ describe("runtime: createWebHandler middleware", () => {
     assert.equal(calls, 1);
   });
 
-  it("does not run for internal endpoints", async () => {
+  it("enforces middleware on /__elur-js/render against the target page", async () => {
     let calls = 0;
     const handler = createWebHandler(
       { pages: [], api: [] },
@@ -765,14 +766,18 @@ describe("runtime: createWebHandler middleware", () => {
             calls++;
             return new Response("blocked", { status: 401 });
           },
-          config: {},
+          config: { matcher: ["/admin/:path*"] },
         },
       },
     );
 
-    const res = await handler(new Request("http://localhost/__elur-js/render"));
-    assert.notEqual(res.status, 401, "render endpoint bypasses middleware");
-    assert.equal(calls, 0);
+    const blocked = await handler(new Request("http://localhost/__elur-js/render?page=/admin/panel"));
+    assert.equal(blocked.status, 401, "protected page cannot be bypassed via render endpoint");
+    assert.equal(calls, 1);
+
+    const allowed = await handler(new Request("http://localhost/__elur-js/render?page=/public"));
+    assert.notEqual(allowed.status, 401, "unmatched page is not blocked by matcher");
+    assert.equal(calls, 1);
   });
 
   it("runs after redirects (redirect wins first)", async () => {

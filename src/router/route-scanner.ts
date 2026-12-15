@@ -108,7 +108,8 @@ async function collectFiles(dir: string): Promise<string[]> {
     const entries = await readdir(dir, { withFileTypes: true });
     return entries
       .filter((e) => e.isFile() && e.name.endsWith(".ts"))
-      .map((e) => e.name);
+      .map((e) => e.name)
+      .sort();
   } catch {
     return [];
   }
@@ -117,7 +118,7 @@ async function collectFiles(dir: string): Promise<string[]> {
 async function collectDirs(dir: string): Promise<string[]> {
   try {
     const entries = await readdir(dir, { withFileTypes: true });
-    return entries.filter((e) => e.isDirectory()).map((e) => e.name);
+    return entries.filter((e) => e.isDirectory()).map((e) => e.name).sort();
   } catch {
     return [];
   }
@@ -191,19 +192,17 @@ async function scanRecursive(
 
   for (const dir of dirs) {
     if (isRouteGroup(dir)) {
-      // Route groups do not add a URL segment, but they can add a layout.
+      // Route groups do not add a URL segment; their own layout.ts (if any)
+      // is collected at the top of the recursive call on groupDir.
       const groupDir = join(currentDir, dir);
-      const groupFiles = await collectFiles(groupDir);
-      const groupLayout = groupFiles.includes("layout.ts")
-        ? join(groupDir, "layout.ts")
-        : undefined;
       await scanRecursive(
         appDir,
         groupDir,
         urlSegments,
         params,
-        groupLayout ? [...currentLayouts, groupLayout] : currentLayouts,
+        currentLayouts,
         result,
+        hasOptionalCatchAll,
       );
       continue;
     }

@@ -11,7 +11,7 @@
 // Boundaries are tracked per-request via AsyncLocalStorage to avoid global
 // state leakage between concurrent requests.
 
-import type { ElurTemplate } from "@elurjs/core";
+import { ELUR_RENDER_PROTOCOL, type ElurTemplate, type ServerRenderProtocolContext } from "@elurjs/core";
 import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 
@@ -105,6 +105,12 @@ export function streamBoundary<T>(options: StreamBoundaryOptions<T>): ElurTempla
 
   return {
     __isElurTemplate: true as const,
+    [ELUR_RENDER_PROTOCOL]: {
+      async renderServer(serverCtx: ServerRenderProtocolContext) {
+        const fallbackHtml = await serverCtx.render(options.fallback, { markers: false });
+        return buildFallbackHtml(id, fallbackHtml);
+      },
+    },
     mount(container: Element | string) {
       const el = typeof container === "string" ? document.querySelector(container) : container;
       if (!el) throw new Error("[elur-kit] streamBoundary(): container not found");

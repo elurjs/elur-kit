@@ -19,6 +19,8 @@ export interface RedisCacheAdapterOptions {
   client: RedisClient;
   /** Key prefix to namespace cache entries. Default: "elur-kit:". */
   prefix?: string;
+  /** Extra retention window (seconds) past `revalidate` for SWR. Default: 86400. */
+  staleRetentionSeconds?: number;
 }
 
 export interface RedisClient {
@@ -34,6 +36,7 @@ export interface RedisClient {
 export function createRedisCacheAdapter(options: RedisCacheAdapterOptions): CacheAdapter {
   const client = options.client;
   const prefix = options.prefix ?? "elur-kit:";
+  const staleRetentionSeconds = options.staleRetentionSeconds ?? 86_400;
 
   const dataKey = (key: string) => `${prefix}data:${key}`;
   const tagKey = (tag: string) => `${prefix}tag:${tag}`;
@@ -59,9 +62,11 @@ export function createRedisCacheAdapter(options: RedisCacheAdapterOptions): Cach
     const fullKey = dataKey(key);
     const serialized = JSON.stringify(entry);
 
-    // Set TTL on the Redis key if revalidate is set (convert seconds to ms for PX).
+    // Retain entries past `revalidate` by `staleRetentionSeconds` so SWR can
+    // still read and serve the stale HTML while revalidating in the background.
     if (opts.revalidate > 0) {
-      await client.set(fullKey, serialized, { PX: opts.revalidate * 1000 });
+      const ttlSeconds = opts.revalidate + staleRetentionSeconds;
+      await client.set(fullKey, serialized, { PX: ttlSeconds * 1000 });
     } else {
       await client.set(fullKey, serialized);
     }
@@ -123,6 +128,8 @@ export interface CloudflareKVAdapterOptions {
   namespace: CloudflareKVNamespace;
   /** Key prefix to namespace cache entries. Default: "elur-kit:". */
   prefix?: string;
+  /** Extra retention window (seconds) past `revalidate` for SWR. Default: 86400. */
+  staleRetentionSeconds?: number;
 }
 
 export interface CloudflareKVNamespace {
@@ -135,6 +142,7 @@ export interface CloudflareKVNamespace {
 export function createCloudflareKVCacheAdapter(options: CloudflareKVAdapterOptions): CacheAdapter {
   const kv = options.namespace;
   const prefix = options.prefix ?? "elur-kit:";
+  const staleRetentionSeconds = options.staleRetentionSeconds ?? 86_400;
 
   const dataKey = (key: string) => `${prefix}data:${key}`;
   const tagKey = (tag: string) => `${prefix}tag:${tag}`;
@@ -175,9 +183,10 @@ export function createCloudflareKVCacheAdapter(options: CloudflareKVAdapterOptio
     const fullKey = dataKey(key);
     const serialized = JSON.stringify(entry);
 
-    // KV supports expirationTtl in seconds.
+    // Retain entries past `revalidate` for SWR and honor KV's 60s minimum TTL.
     if (opts.revalidate > 0) {
-      await kv.put(fullKey, serialized, { expirationTtl: opts.revalidate });
+      const expirationTtl = Math.max(60, Math.ceil(opts.revalidate + staleRetentionSeconds));
+      await kv.put(fullKey, serialized, { expirationTtl });
     } else {
       await kv.put(fullKey, serialized);
     }

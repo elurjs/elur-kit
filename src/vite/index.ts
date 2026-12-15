@@ -11,7 +11,7 @@ import { renderPage, renderErrorPage } from "../ssr/render.js";
 import { setContentRoot, clearContentCache } from "../content/collections.js";
 import { loadMiddleware, matchesMiddleware, runMiddleware, type LoadedMiddleware } from "../middleware/index.js";
 import { elurJsInterpolationPlugin, shouldUseLegacyInterpolation, type InterpolationMode } from "./interpolation-plugin.js";
-import { incomingMessageToRequest } from "../runtime/node-http.js";
+import { incomingMessageToRequest, readNodeRequestBody, PayloadTooLargeError, sendWebResponse } from "../runtime/node-http.js";
 
 export interface ElurJsKitViteOptions {
   /** App directory relative to Vite root (default: src/app). */
@@ -105,11 +105,41 @@ export function elurJsKit(options: ElurJsKitViteOptions = {}): Plugin[] {
       const appDirPath = resolve(root, appDir);
       const islandsDirPath = resolve(root, islandsDir);
       const contentDirPath = resolve(root, contentDir);
-      setupHmr(server, appDirPath, islandsDirPath, contentDirPath, root, generatedEntry, hydrateImport, routerImport, options.router, () => {
+      const middlewarePaths = [
+        resolve(root, "src/middleware.ts"),
+        resolve(root, "src/middleware.js"),
+        resolve(root, "src/middleware.mjs"),
+      ];
+      setupHmr(server, appDirPath, islandsDirPath, contentDirPath, middlewarePaths, root, generatedEntry, hydrateImport, routerImport, options.router, () => {
         routes = null;
         actions = {};
         clearContentCache();
+      }, async () => {
+        middleware = await loadMiddleware(root);
       });
+
+      const runDevMiddleware = async (
+        request: Request,
+        targetPath: string,
+      ): Promise<
+        | { kind: "response"; response: Response }
+        | { kind: "continue"; request: Request; locals?: Record<string, unknown> }
+      > => {
+        if (!middleware || !matchesMiddleware(targetPath, middleware.config)) {
+          return { kind: "continue", request };
+        }
+        const mwResult = await runMiddleware(middleware, request);
+        if (mwResult.kind === "response") {
+          return { kind: "response", response: mwResult.response };
+        }
+        let nextReq = request;
+        if (mwResult.headers) {
+          const merged = new Headers(request.headers);
+          for (const [k, v] of Object.entries(mwResult.headers)) merged.set(k, v);
+          nextReq = new Request(request, { headers: merged });
+        }
+        return { kind: "continue", request: nextReq, locals: mwResult.locals };
+      };
 
       server.middlewares.use(async (req, res, next) => {
         const requestUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
@@ -118,12 +148,23 @@ export function elurJsKit(options: ElurJsKitViteOptions = {}): Plugin[] {
         // Server actions endpoint.
         if (urlPath === "/__elur-js/actions" && req.method === "POST") {
           try {
-            const body = await readRequestBody(req);
+            const body = await readNodeRequestBody(req, options.actionSecurity?.bodyLimit);
             const request = incomingMessageToRequest(req, body);
-            const response = await handleActionRequest(request, resolveAction, options.actionSecurity);
-            res.writeHead(response.status, Object.fromEntries(response.headers.entries()));
-            res.end(await response.text());
+            const response = await handleActionRequest(request, resolveAction, {
+              ...options.actionSecurity,
+              beforeExecute: async ({ page }) => {
+                const mw = await runDevMiddleware(request, page ?? "/__elur-js/actions");
+                if (mw.kind === "response") return mw.response;
+                return { locals: mw.locals };
+              },
+            });
+            await sendWebResponse(res, response);
           } catch (err) {
+            if (err instanceof PayloadTooLargeError) {
+              res.writeHead(413, { "Content-Type": "text/plain; charset=utf-8" });
+              res.end("Request body too large");
+              return;
+            }
             console.error("[elur-kit] action error:", err);
             res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
             res.end(String(err));
@@ -155,7 +196,12 @@ export function elurJsKit(options: ElurJsKitViteOptions = {}): Plugin[] {
             const page = requestUrl.searchParams.get("page") ?? "/";
             const search = requestUrl.searchParams.get("search") ?? "";
             const wantsJson = (req.headers["accept"] ?? "").includes("application/json");
-            const request = incomingMessageToRequest(req);
+            const rawRequest = incomingMessageToRequest(req);
+            const mw = await runDevMiddleware(rawRequest, page);
+            if (mw.kind === "response") {
+              await sendWebResponse(res, mw.response);
+              return;
+            }
             const result = await renderPageBody({
               routes: currentRoutes,
               pathname: page,
@@ -163,11 +209,11 @@ export function elurJsKit(options: ElurJsKitViteOptions = {}): Plugin[] {
               config: { lang, clientEntry },
               actions: actionNames(currentActions),
               importer: ssrLoad,
-              request,
+              request: mw.request,
+              locals: mw.locals,
             });
             if (result.response) {
-              res.writeHead(result.response.status, Object.fromEntries(result.response.headers.entries()));
-              res.end(Buffer.from(await result.response.arrayBuffer()));
+              await sendWebResponse(res, result.response);
               return;
             }
             const { body, title, head, clearActionErrorCookie, data, actions: actionsPayload } = result;
@@ -203,44 +249,56 @@ export function elurJsKit(options: ElurJsKitViteOptions = {}): Plugin[] {
           }
         }
 
-        if (!urlPath.startsWith("/@") && !urlPath.startsWith("/node_modules/") && !urlPath.includes(".")) {
-          const apiMatch = matchApiRoute(urlPath, currentRoutes.api);
-          if (apiMatch) {
-            try {
-              const mod = (await ssrLoad(apiMatch.route.routePath)) as Record<
-                string,
-                (request: Request, context?: { params: Record<string, string | string[]> }) => unknown
-              >;
-              const handler = mod[req.method ?? "GET"];
-              if (typeof handler !== "function") {
-                res.writeHead(405, { "Content-Type": "text/plain" });
-                res.end(`Method not allowed: ${req.method}`);
-                return;
-              }
-              const body = req.method && req.method !== "GET" && req.method !== "HEAD" ? await readRequestBody(req) : undefined;
-              const request = incomingMessageToRequest(req, body);
-              const response = (await handler(request, { params: apiMatch.params })) as Response;
-              res.writeHead(response.status, Object.fromEntries(response.headers.entries()));
-              res.end(Buffer.from(await response.arrayBuffer()));
-            } catch (err) {
-              console.error("[elur-kit] API route error:", err);
-              res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
-              res.end(String(err));
+        // Skip Vite internals immediately.
+        if (urlPath.startsWith("/@") || urlPath.startsWith("/node_modules/") || urlPath.startsWith("/__vite")) {
+          next();
+          return;
+        }
+
+        // Match API routes before falling through to static assets so paths
+        // with dots in dynamic segments (e.g. /api/v1.0/users/john.doe) work.
+        const apiMatch = matchApiRoute(urlPath, currentRoutes.api);
+        if (apiMatch) {
+          try {
+            const body = req.method && req.method !== "GET" && req.method !== "HEAD"
+              ? await readNodeRequestBody(req, options.actionSecurity?.bodyLimit)
+              : undefined;
+            const rawRequest = incomingMessageToRequest(req, body);
+            const mw = await runDevMiddleware(rawRequest, urlPath);
+            if (mw.kind === "response") {
+              await sendWebResponse(res, mw.response);
+              return;
             }
-            return;
+            const mod = (await ssrLoad(apiMatch.route.routePath)) as Record<
+              string,
+              (request: Request, context?: { params: Record<string, string | string[]>; locals?: Record<string, unknown> }) => unknown
+            >;
+            const handler = mod[req.method ?? "GET"];
+            if (typeof handler !== "function") {
+              res.writeHead(405, { "Content-Type": "text/plain" });
+              res.end(`Method not allowed: ${req.method}`);
+              return;
+            }
+            const response = (await handler(mw.request, { params: apiMatch.params, locals: mw.locals })) as Response;
+            await sendWebResponse(res, response);
+          } catch (err) {
+            if (err instanceof PayloadTooLargeError) {
+              res.writeHead(413, { "Content-Type": "text/plain; charset=utf-8" });
+              res.end("Request body too large");
+              return;
+            }
+            console.error("[elur-kit] API route error:", err);
+            res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end(String(err));
           }
+          return;
         }
 
         // Run middleware before SSR rendering.
-        let middlewareHeaders: Record<string, string> | undefined;
-        if (middleware && matchesMiddleware(urlPath, middleware.config)) {
-          const mwResult = await runMiddleware(middleware, incomingMessageToRequest(req));
-          if (mwResult.kind === "response") {
-            res.writeHead(mwResult.response.status, Object.fromEntries(mwResult.response.headers.entries()));
-            res.end(Buffer.from(await mwResult.response.arrayBuffer()));
-            return;
-          }
-          middlewareHeaders = mwResult.headers;
+        const mw = await runDevMiddleware(incomingMessageToRequest(req), urlPath);
+        if (mw.kind === "response") {
+          await sendWebResponse(res, mw.response);
+          return;
         }
 
         const handled = await handleSsrRequest(req, res, next, {
@@ -249,7 +307,8 @@ export function elurJsKit(options: ElurJsKitViteOptions = {}): Plugin[] {
           clientEntry,
           lang,
           ssrLoad,
-          middlewareHeaders,
+          request: mw.request,
+          middlewareLocals: mw.locals,
         });
         if (!handled) next();
       });
@@ -270,15 +329,18 @@ function setupHmr(
   appDirPath: string,
   islandsDirPath: string,
   contentDirPath: string,
+  middlewarePaths: string[],
   root: string,
   generatedEntry: string,
   hydrateImport: string,
   routerImport: string,
   routerOptions: ElurJsKitViteOptions["router"],
   invalidate: () => void,
+  reloadMiddleware: () => Promise<void>,
 ) {
+  const isMiddleware = (path: string) => middlewarePaths.includes(path);
   const isRelevant = (path: string) =>
-    path.startsWith(appDirPath) || path.startsWith(islandsDirPath) || path.startsWith(contentDirPath);
+    path.startsWith(appDirPath) || path.startsWith(islandsDirPath) || path.startsWith(contentDirPath) || isMiddleware(path);
 
   async function regenerateIslandEntry() {
     const islands = await scanIslands(islandsDirPath);
@@ -292,6 +354,11 @@ function setupHmr(
 
   server.watcher.on("change", async (path) => {
     if (!isRelevant(path)) return;
+    if (isMiddleware(path)) {
+      await reloadMiddleware();
+      console.log("[elur-kit] HMR reloaded middleware:", path);
+      return;
+    }
     invalidate();
     const mod = server.moduleGraph.getModuleById(path);
     if (mod) server.moduleGraph.invalidateModule(mod);
@@ -307,6 +374,10 @@ function setupHmr(
 
   server.watcher.on("add", async (path) => {
     if (!isRelevant(path)) return;
+    if (isMiddleware(path)) {
+      await reloadMiddleware();
+      return;
+    }
     invalidate();
     if (path.startsWith(islandsDirPath)) {
       await regenerateIslandEntry();
@@ -316,6 +387,10 @@ function setupHmr(
 
   server.watcher.on("unlink", async (path) => {
     if (!isRelevant(path)) return;
+    if (isMiddleware(path)) {
+      await reloadMiddleware();
+      return;
+    }
     invalidate();
     const mod = server.moduleGraph.getModuleById(path);
     if (mod) server.moduleGraph.invalidateModule(mod);
@@ -360,26 +435,17 @@ function createActionResolver(
   };
 }
 
-function readRequestBody(req: Connect.IncomingMessage): Promise<string> {
-  return new Promise((resolve, reject) => {
-    let body = "";
-    req.setEncoding("utf8");
-    req.on("data", (chunk) => {
-      body += chunk;
-    });
-    req.on("end", () => resolve(body));
-    req.on("error", reject);
-  });
-}
-
 interface SsrHandlerOptions {
   routes: Awaited<ReturnType<typeof scanRoutes>> | null;
   actions: ActionRegistry;
   clientEntry: string;
   lang: string;
   ssrLoad: (path: string) => Promise<unknown>;
-  middlewareHeaders?: Record<string, string>;
+  request: Request;
+  middlewareLocals?: Record<string, unknown>;
 }
+
+const STATIC_ASSET_EXT_RE = /\.(?:css|js|mjs|cjs|ts|tsx|jsx|json|map|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|eot|otf|mp4|webm|mp3|wav|pdf|txt|xml|wasm)$/i;
 
 async function handleSsrRequest(
   req: Connect.IncomingMessage,
@@ -394,37 +460,35 @@ async function handleSsrRequest(
   if (urlPath.includes("?")) urlPath = urlPath.split("?")[0];
 
   // Let Vite handle its own internals and assets.
-  if (urlPath.startsWith("/@") || urlPath.startsWith("/node_modules/")) {
+  if (urlPath.startsWith("/@") || urlPath.startsWith("/node_modules/") || urlPath.startsWith("/__vite")) {
     return false;
   }
-
-  // Skip explicit file requests.
-  if (urlPath.includes(".")) return false;
 
   const config = { lang: options.lang, clientEntry: options.clientEntry };
   const match = matchRoute(urlPath, options.routes.pages);
   if (match) {
     try {
-      const request = incomingMessageToRequest(req);
-      if (options.middlewareHeaders) {
-        for (const [name, value] of Object.entries(options.middlewareHeaders)) request.headers.set(name, value);
-      }
-      const { html, clearActionErrorCookie } = await renderPage({
+      const result = await renderPage({
         route: match.route,
         params: match.params,
         searchParams: new URLSearchParams(req.url?.split("?")[1] ?? ""),
         config,
         importer: options.ssrLoad,
         actions: publicActions,
-        request,
+        request: options.request,
+        locals: options.middlewareLocals,
       });
+      if (result.response) {
+        await sendWebResponse(res, result.response);
+        return true;
+      }
       const responseHeaders: Record<string, string> = {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store, must-revalidate",
       };
-      if (clearActionErrorCookie) responseHeaders["Set-Cookie"] = clearActionErrorCookie;
+      if (result.clearActionErrorCookie) responseHeaders["Set-Cookie"] = result.clearActionErrorCookie;
       res.writeHead(200, responseHeaders);
-      res.end(html);
+      res.end(result.html);
       return true;
     } catch (err) {
       console.error("[elur-kit] SSR render error:", err);
@@ -452,6 +516,9 @@ async function handleSsrRequest(
       return true;
     }
   }
+
+  // Only skip unmatched static asset files so Vite can serve them from public/.
+  if (STATIC_ASSET_EXT_RE.test(urlPath)) return false;
 
   const errorResult = await renderErrorPage({
     routes: options.routes,

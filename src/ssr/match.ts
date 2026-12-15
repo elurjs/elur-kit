@@ -14,6 +14,44 @@ export interface MatchResult {
  *
  * URL segments are safely decoded (plan §11.1, runtime-security §10).
  */
+interface CompiledRoute<T extends { path: string }> {
+  route: T;
+  segments: string[];
+  ranks: number[];
+}
+
+const compiledCache = new WeakMap<readonly { path: string }[], CompiledRoute<{ path: string }>[]>();
+
+function segmentRank(segment: string): number {
+  if (segment.endsWith("*")) return 1; // catch-all (lowest)
+  if (segment.startsWith(":")) return 2; // dynamic param
+  return 3; // static literal (highest)
+}
+
+function compareCompiled(a: CompiledRoute<{ path: string }>, b: CompiledRoute<{ path: string }>): number {
+  const maxLen = Math.max(a.ranks.length, b.ranks.length);
+  for (let i = 0; i < maxLen; i++) {
+    const ra = a.ranks[i] ?? 0;
+    const rb = b.ranks[i] ?? 0;
+    if (ra !== rb) return rb - ra;
+  }
+  return 0;
+}
+
+function getCompiledRoutes<T extends { path: string }>(routes: T[]): CompiledRoute<T>[] {
+  const cached = compiledCache.get(routes);
+  if (cached && cached.length === routes.length) {
+    return cached as CompiledRoute<T>[];
+  }
+  const compiled: CompiledRoute<T>[] = routes.map((route) => {
+    const segments = route.path.split("/").filter(Boolean);
+    return { route, segments, ranks: segments.map(segmentRank) };
+  });
+  compiled.sort(compareCompiled);
+  compiledCache.set(routes, compiled);
+  return compiled;
+}
+
 export function matchRoute(
   pathname: string,
   routes: PageRoute[],
@@ -21,11 +59,8 @@ export function matchRoute(
   const cleanPath = pathname.split("?")[0];
   const requestSegments = cleanPath.split("/").filter(Boolean).map(safeDecodeURIComponent);
 
-  const sorted = [...routes].sort((a, b) => specificity(b.path) - specificity(a.path));
-
-  for (const route of sorted) {
-    const routeSegments = route.path.split("/").filter(Boolean);
-    const match = tryMatch(requestSegments, routeSegments, route.optionalCatchAll);
+  for (const { route, segments } of getCompiledRoutes(routes)) {
+    const match = tryMatch(requestSegments, segments, route.optionalCatchAll);
     if (match) {
       return { route, params: match, searchParams: new URLSearchParams() };
     }
@@ -46,11 +81,8 @@ export function matchApiRoute<T extends { path: string }>(pathname: string, rout
   const cleanPath = pathname.split("?")[0];
   const requestSegments = cleanPath.split("/").filter(Boolean).map(safeDecodeURIComponent);
 
-  const sorted = [...routes].sort((a, b) => specificity(b.path) - specificity(a.path));
-
-  for (const route of sorted) {
-    const routeSegments = route.path.split("/").filter(Boolean);
-    const match = tryMatch(requestSegments, routeSegments);
+  for (const { route, segments } of getCompiledRoutes(routes)) {
+    const match = tryMatch(requestSegments, segments);
     if (match) {
       return { route, params: match };
     }
@@ -69,14 +101,6 @@ function safeDecodeURIComponent(segment: string): string {
   } catch {
     return segment;
   }
-}
-
-function specificity(path: string): number {
-  return path.split("/").filter(Boolean).reduce((score, segment) => {
-    if (segment.endsWith("*")) return score;
-    if (segment.startsWith(":")) return score + 1;
-    return score + 2;
-  }, 0);
 }
 
 function tryMatch(

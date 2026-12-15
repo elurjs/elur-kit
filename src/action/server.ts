@@ -20,19 +20,30 @@ export type ActionResolver = (
 export interface ActionSecurityOptions extends OriginCheckOptions {
   /** Maximum body size in bytes. Defaults to 1MB (1_048_576). */
   bodyLimit?: number;
+  /**
+   * Optional hook executed after parsing the action name/page and before
+   * running the action. Used by `createWebHandler` to run user middleware on
+   * the action's target page scope and propagate `locals` into `ActionContext`.
+   */
+  beforeExecute?: (info: {
+    name: string;
+    page?: string;
+  }) => Promise<Response | { locals?: Record<string, unknown>; params?: Record<string, string | string[]> } | void>;
 }
 
 /** Default body size limit: 1MB. */
 const DEFAULT_BODY_LIMIT = 1_048_576;
 
+const FORBIDDEN_FORM_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 /**
- * Reads the request body as text, enforcing a maximum size.
- * Returns a 413 response if the body exceeds the limit.
+ * Reads the request body as raw bytes, enforcing a maximum size even under
+ * chunked transfer encoding without `Content-Length`.
  */
-async function readBodyWithLimit(
+async function readBodyBytesWithLimit(
   request: Request,
   limit: number,
-): Promise<{ ok: true; text: string } | { ok: false; response: Response }> {
+): Promise<{ ok: true; bytes: Uint8Array } | { ok: false; response: Response }> {
   const contentLength = request.headers.get("Content-Length");
   if (contentLength && parseInt(contentLength, 10) > limit) {
     return {
@@ -43,11 +54,9 @@ async function readBodyWithLimit(
       }),
     };
   }
-  // Read the body as a stream with a size cap to prevent memory exhaustion
-  // from chunked transfer encoding without Content-Length.
   const reader = request.body?.getReader();
   if (!reader) {
-    return { ok: true, text: "" };
+    return { ok: true, bytes: new Uint8Array(0) };
   }
   const chunks: Uint8Array[] = [];
   let totalSize = 0;
@@ -77,22 +86,77 @@ async function readBodyWithLimit(
     total.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return { ok: true, text: new TextDecoder().decode(total) };
+  return { ok: true, bytes: total };
+}
+
+/**
+ * Reads the request body as text, enforcing a maximum size.
+ * Returns a 413 response if the body exceeds the limit.
+ */
+async function readBodyWithLimit(
+  request: Request,
+  limit: number,
+): Promise<{ ok: true; text: string } | { ok: false; response: Response }> {
+  const bytesResult = await readBodyBytesWithLimit(request, limit);
+  if (!bytesResult.ok) return bytesResult;
+  return { ok: true, text: new TextDecoder().decode(bytesResult.bytes) };
+}
+
+function appendFormValue(target: Record<string, unknown>, key: string, value: unknown): void {
+  if (FORBIDDEN_FORM_KEYS.has(key)) return;
+  if (!Object.prototype.hasOwnProperty.call(target, key)) {
+    target[key] = value;
+  } else if (Array.isArray(target[key])) {
+    (target[key] as unknown[]).push(value);
+  } else {
+    target[key] = [target[key], value];
+  }
 }
 
 function parseFormBody(body: string): Record<string, unknown> {
   const params = new URLSearchParams(body);
-  const result: Record<string, unknown> = {};
+  const result: Record<string, unknown> = Object.create(null);
   for (const [key, value] of params) {
-    if (result[key] === undefined) {
-      result[key] = value;
-    } else if (Array.isArray(result[key])) {
-      (result[key] as unknown[]).push(value);
-    } else {
-      result[key] = [result[key], value];
+    appendFormValue(result, key, value);
+  }
+  return { ...result };
+}
+
+/**
+ * Ensures progressive-enhancement redirect targets stay same-origin (preventing
+ * open redirects via spoofed `Referer` headers or untrusted return values).
+ */
+function sanitizeSameOriginRedirect(
+  candidate: string | null | undefined,
+  requestUrl: string,
+  fromActionResult = false,
+): string {
+  if (!candidate) return "/";
+  const trimmed = candidate.trim();
+  if (!trimmed) return "/";
+  // Block protocol-relative URLs and dangerous schemes.
+  if (trimmed.startsWith("//") || /^(?:javascript|data|vbscript):/i.test(trimmed)) {
+    return "/";
+  }
+  if (/^https?:/i.test(trimmed)) {
+    try {
+      const reqOrigin = new URL(requestUrl).origin;
+      const resolved = new URL(trimmed);
+      if (resolved.origin !== reqOrigin) return "/";
+      return resolved.pathname + resolved.search + resolved.hash;
+    } catch {
+      return "/";
     }
   }
-  return result;
+  if (fromActionResult) return trimmed;
+  try {
+    const reqOrigin = new URL(requestUrl).origin;
+    const resolved = new URL(trimmed, reqOrigin);
+    if (resolved.origin !== reqOrigin) return "/";
+    return resolved.pathname + resolved.search + resolved.hash;
+  } catch {
+    return "/";
+  }
 }
 
 async function parseActionRequest(
@@ -145,19 +209,18 @@ async function parseActionRequest(
     // Content-Length against the limit. For urlencoded, use our size-capped
     // reader to handle chunked encoding without Content-Length.
     if (contentType.includes("multipart/form-data")) {
-      const contentLength = request.headers.get("Content-Length");
-      if (contentLength && parseInt(contentLength, 10) > bodyLimit) {
-        return {
-          ok: false,
-          response: new Response("Request body too large", {
-            status: 413,
-            headers: { "Content-Type": "text/plain" },
-          }),
-        };
-      }
+      // Enforce bodyLimit on the actual stream bytes (not just Content-Length)
+      // so chunked multipart uploads cannot bypass the limit.
+      const bytesResult = await readBodyBytesWithLimit(request, bodyLimit);
+      if (!bytesResult.ok) return { ok: false, response: bytesResult.response };
       let form: FormData;
       try {
-        form = await request.formData();
+        const boundedRequest = new Request(request.url, {
+          method: "POST",
+          headers: { "Content-Type": contentType },
+          body: bytesResult.bytes as unknown as BodyInit,
+        });
+        form = await boundedRequest.formData();
       } catch {
         return {
           ok: false,
@@ -169,12 +232,12 @@ async function parseActionRequest(
       }
       name = form.get("__elur_js_action_name") as string | null ?? undefined;
       page = form.get("__elur_js_action_page") as string | null ?? undefined;
-      const input: Record<string, unknown> = {};
+      const input: Record<string, unknown> = Object.create(null);
       for (const [key, value] of form) {
         if (key === "__elur_js_action_name" || key === "__elur_js_action_page") continue;
-        input[key] = value;
+        appendFormValue(input, key, value);
       }
-      args = [input];
+      args = [{ ...input }];
     } else {
       const bodyResult = await readBodyWithLimit(request, bodyLimit);
       if (!bodyResult.ok) return { ok: false, response: bodyResult.response };
@@ -247,6 +310,15 @@ export async function handleActionRequest(
 
   const { name, page, args, wantsJson } = parsed;
 
+  let actionLocals: Record<string, unknown> = {};
+  let actionParams: Record<string, string | string[]> = {};
+  if (security.beforeExecute) {
+    const hookResult = await security.beforeExecute({ name, page });
+    if (hookResult instanceof Response) return hookResult;
+    if (hookResult?.locals) actionLocals = hookResult.locals;
+    if (hookResult?.params) actionParams = hookResult.params;
+  }
+
   try {
     const action = await resolveAction(name, page);
     if (!action) {
@@ -258,9 +330,7 @@ export async function handleActionRequest(
     }
 
     // defineAction() functions take (input, ctx) and carry __elurAction
-    // metadata; legacy plain actions take (...args). Route params are not
-    // known at this endpoint (actions resolve by page path), so params and
-    // locals start empty — middleware/page context can fill them elsewhere.
+    // metadata; legacy plain actions take (...args).
     const actionMeta = (action as { __elurAction?: { invalidateTags?: readonly string[]; invalidatePaths?: readonly string[] } }).__elurAction;
     let result: unknown;
     if (actionMeta) {
@@ -268,8 +338,8 @@ export async function handleActionRequest(
         request,
         signal: request.signal,
         idempotencyKey: request.headers.get("Idempotency-Key") ?? undefined,
-        params: {},
-        locals: {},
+        params: actionParams,
+        locals: actionLocals,
       };
       result = await action(args[0], ctx);
     } else {
@@ -295,13 +365,12 @@ export async function handleActionRequest(
         });
       }
       // Progressive enhancement: redirect back with the failure in a cookie.
-      const referer = request.headers.get("Referer") ?? "/";
-      const url = new URL(referer, "http://localhost");
+      const safeLocation = sanitizeSameOriginRedirect(request.headers.get("Referer"), request.url);
       const { value } = encodeActionErrorCookie(result.data, result.status);
       return new Response(null, {
         status: 303,
         headers: {
-          Location: url.pathname + url.search,
+          Location: safeLocation,
           "Content-Type": "text/plain",
           "Set-Cookie": setActionErrorCookieHeader(value),
         },
@@ -331,12 +400,14 @@ export async function handleActionRequest(
       });
     }
 
-    // For progressive enhancement (plain form POST), redirect back.
-    const referer = request.headers.get("Referer") ?? "/";
+    // For progressive enhancement (plain form POST), redirect back safely.
+    const safeLocation = typeof result === "string"
+      ? sanitizeSameOriginRedirect(result, request.url, true)
+      : sanitizeSameOriginRedirect(request.headers.get("Referer"), request.url, false);
     return new Response(null, {
       status: 303,
       headers: {
-        Location: typeof result === "string" ? result : referer,
+        Location: safeLocation,
         "Content-Type": "text/plain",
       },
     });

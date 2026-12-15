@@ -111,7 +111,8 @@ By default it looks for `src/app/` and `src/islands/` and writes to `dist/`:
 ```bash
 elur-kit build
 # → dist/index.html
-# → dist/_elur/entry-client.js   (after bundling the generated entry)
+# → dist/_elur/entry-client-[hash].js   (content-hashed; see cache-busting below)
+# → dist/_elur/client-manifest.json     (resolved entry URLs for SSR/adapters)
 ```
 
 Run the dev server with rebuild-on-change:
@@ -267,6 +268,14 @@ routes you want cached.
   for streamed routes (the `X-Accel-Buffering: no` header covers nginx).
 
 ## What's new in v2.5 / v2.6
+
+**v2.7: hardened runtime + automatic client cache-busting.** Server-action
+security (CSRF origin checks, body limits, open-redirect/prototype-pollution
+protection), middleware enforced on internal endpoints with `locals` propagated
+to loaders and actions, unified deployment adapters, ISR stale-while-revalidate
+with single-flight, and content-hashed client entries so redeploys never serve
+stale JavaScript. Requires `@elurjs/core ^4.1.0`. See
+[Client asset cache-busting](#client-asset-cache-busting).
 
 **v2.6:** stable release line on top of the v2.5 feature set — `@elurjs/core` peer widened to `^3.6.2 || ^3.7.0-beta.0 || ^4.0.0` (full Elur 4 support).
 
@@ -1550,6 +1559,27 @@ two-input config) or when that config declares `.elur/router.ts` as a
 second input. A single-input config keeps the router embedded in
 `entry-client.js` (emitted whenever islands exist *or* the router is on).
 Set `js: "legacy"` to restore the pre-split behavior unconditionally.
+
+### Client asset cache-busting
+
+Production redeploys never serve stale client JavaScript. `elur-kit build`
+bundles the client entry **before** rendering any HTML and records the exact
+URLs in `dist/_elur/client-manifest.json`:
+
+- **Default builds** (no `vite.client.config.*`) emit content-hashed
+  filenames — `entry-client-[hash].js`, `router-[hash].js`,
+  `chunks/[name]-[hash].js` — so every code change produces a brand-new URL.
+- **Custom `vite.client.config.*` builds** that emit stable filenames
+  (`entry-client.js`) automatically get a `?v=<sha256-8>` content-hash query
+  suffix instead — no config changes required.
+- Static HTML, `preview`, `start`, dev, and all four deployment adapters
+  (Node, Bun, Vercel, Netlify) read the same manifest, so the HTML and the
+  emitted assets can never drift apart — even when the browser or a CDN
+  cached a previous deploy.
+
+Because the URLs are content-addressed, hashed assets are safe to cache
+long-term (`immutable`), while HTML always revalidates. If you front the app
+with a CDN, no manual invalidation is needed after each deploy.
 
 ## Project conventions
 

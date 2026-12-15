@@ -110,7 +110,12 @@ function escapeHtml(value: string): string {
  * `</script>` sequence in the data cannot break out of the tag.
  */
 export function serializeData(data: unknown): string {
-  return JSON.stringify(data ?? null).replace(/</g, "\\u003c");
+  return JSON.stringify(data ?? null)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
 }
 
 /**

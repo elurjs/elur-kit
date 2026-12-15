@@ -1,6 +1,6 @@
 {
   "name": "@elurjs/kit",
-  "version": "2.6.1",
+  "version": "2.7.0",
   "description": "Full-stack framework for Elur — file-based routing, SSG and islands.",
   "license": "MIT",
   "author": "Deiver Vasquez",
@@ -274,7 +274,7 @@
     "tsx": "^4.23.12"
   },
   "peerDependencies": {
-    "@elurjs/core": "^4.0.5",
+    "@elurjs/core": "^4.1.0",
     "@elurjs/vite-plugin-elur": "^2.2.1",
     "marked": "^16.0.0 || ^17.0.0 || ^18.0.0",
     "sharp": "^0.33.0 || ^0.34.0 || ^0.35.0",
@@ -297,7 +297,7 @@
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "^0.18.5",
-    "@elurjs/core": "^4.0.5",
+    "@elurjs/core": "^4.1.0",
     "@elurjs/vite-plugin-elur": "^2.2.1",
     "@playwright/test": "^1.62.1",
     "@types/node": "^26.5.0",

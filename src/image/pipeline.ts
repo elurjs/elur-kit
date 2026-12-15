@@ -1,38 +1,20 @@
-// --- Image pipeline: build-time variant generation with sharp (optional) ---
+// --- Image pipeline: legacy build-time variant generation (deprecated) ---
 //
-// When `sharp` is installed, the pipeline generates WebP/AVIF variants at
-// multiple widths for every image registered during the render pass. Variants
-// are written to the output directory with a content-based hash so they can
-// be cached indefinitely.
+// DEPRECATED: this module is a thin compatibility wrapper over the hardened
+// ImageService pipeline (`processImageBatch` in `./service.js`). New code
+// should use `processImageBatch` / `createImageService` directly, which expose
+// the manifest, strict mode, concurrency control and content hashing.
 //
-// When `sharp` is not installed, the pipeline is a no-op and `image()`
-// emits a plain `<img>` with srcset pointing to manually-provided files.
+// The wrapper preserves the historical public API (`processImages`,
+// `isSharpAvailable`) while delegating all work to the hardened service, so
+// legacy consumers automatically gain:
+//   - path containment (`../` traversal rejected)
+//   - atomic variant writes (temp + rename)
+//   - SHA-256 content hashes
+//   - bounded sharp concurrency (no memory spikes on large batches)
 
-import { readFile, mkdir, stat } from "node:fs/promises";
-import { join, dirname, extname, basename } from "node:path";
-import { createHash } from "node:crypto";
 import type { ImageFormat } from "./index.js";
-
-let sharpLoader: (() => Promise<any>) | null | undefined;
-
-async function loadSharp(): Promise<any | null> {
-  if (sharpLoader === null) return null;
-  if (sharpLoader) return sharpLoader();
-  try {
-    // @ts-ignore — `sharp` is an optional peer dependency.
-    const mod = await import("sharp");
-    const sharp = mod.default;
-    if (typeof sharp !== "function") {
-      sharpLoader = null;
-      return null;
-    }
-    sharpLoader = async () => sharp;
-    return sharp;
-  } catch {
-    sharpLoader = null;
-    return null;
-  }
-}
+import { processImageBatch } from "./service.js";
 
 export interface PipelineOptions {
   /** Absolute path to the public directory (source images live here). */
@@ -58,13 +40,23 @@ export interface ProcessedImage {
  * files.
  *
  * If sharp is not installed, returns an empty array and logs a warning once.
+ *
+ * @deprecated Use `processImageBatch` from `@elurjs/kit/image` (or the
+ * `createImageService` API) instead — this wrapper only remains for
+ * backwards compatibility and will be removed in the next major version.
  */
 export async function processImages(
   images: { src: string; widths: number[]; formats: ImageFormat[] }[],
   options: PipelineOptions,
 ): Promise<ProcessedImage[]> {
-  const sharp = await loadSharp();
-  if (!sharp) {
+  const result = await processImageBatch(images, {
+    publicDir: options.publicDir,
+    outDir: options.outDir,
+    formats: options.formats,
+    quality: options.quality,
+  });
+
+  if (!result.optimized) {
     console.warn(
       "[elur-kit] Image optimization requires `sharp`. Install it with:\n" +
       "  npm install sharp\n" +
@@ -75,62 +67,30 @@ export async function processImages(
     return [];
   }
 
-  const { publicDir, outDir, formats = ["webp", "avif"], quality = 80 } = options;
-  const results: ProcessedImage[] = [];
-  let warned = false;
-
-  for (const { src, widths, formats: imgFormats } of images) {
-    const sourcePath = join(publicDir, src.replace(/^\//, ""));
-    try {
-      await stat(sourcePath);
-    } catch {
-      if (!warned) {
-        console.warn(`[elur-kit] Image not found: ${sourcePath}. Skipping.`);
-        warned = true;
-      }
-      continue;
-    }
-
-    const buffer = await readFile(sourcePath);
-    const hash = createHash("md5").update(buffer).digest("hex").slice(0, 8);
-    const ext = extname(src);
-    const base = basename(src, ext);
-    const dir = dirname(src);
-
-    const variants: { path: string; width: number; format: ImageFormat }[] = [];
-    const targetFormats = imgFormats.length > 0 ? imgFormats : formats;
-
-    for (const width of widths) {
-      for (const format of targetFormats) {
-        const variantName = `${base}-${width}w-${hash}.${format}`;
-        const variantRelPath = join(dir, variantName);
-        const variantAbsPath = join(outDir, variantRelPath.replace(/^\//, ""));
-
-        try {
-          await mkdir(dirname(variantAbsPath), { recursive: true });
-          await sharp(buffer)
-            .resize({ width, withoutEnlargement: true })
-            .toFormat(format, { quality })
-            .toFile(variantAbsPath);
-          variants.push({ path: variantRelPath, width, format });
-        } catch (err) {
-          console.warn(`[elur-kit] Failed to generate ${variantName}:`, err);
-        }
-      }
-    }
-
-    if (variants.length > 0) {
-      results.push({ src, variants });
-    }
+  const processed: ProcessedImage[] = [];
+  for (const entry of Object.values(result.manifest.entries)) {
+    if (entry.variants.length === 0) continue;
+    processed.push({
+      src: entry.src,
+      variants: entry.variants.map((variant) => ({
+        path: variant.url.replace(/^\//, ""),
+        width: variant.width,
+        format: variant.format,
+      })),
+    });
   }
-
-  return results;
+  return processed;
 }
 
 /**
  * Checks whether sharp is available without actually loading it.
  */
 export async function isSharpAvailable(): Promise<boolean> {
-  const sharp = await loadSharp();
-  return sharp !== null;
+  try {
+    // @ts-ignore — `sharp` is an optional peer dependency.
+    const mod = await import("sharp");
+    return typeof mod.default === "function";
+  } catch {
+    return false;
+  }
 }

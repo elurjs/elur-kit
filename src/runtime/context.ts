@@ -114,15 +114,19 @@ function parseCookies(header: string): Record<string, string> {
   return result;
 }
 
+function sanitizeCookieToken(raw: string): string {
+  return raw.replace(/[\r\n]/g, "");
+}
+
 function serializeCookie(name: string, value: string, options: CookieOptions): string {
-  const parts = [`${name}=${value}`];
+  const parts = [`${sanitizeCookieToken(name)}=${sanitizeCookieToken(value)}`];
   if (options.httpOnly) parts.push("HttpOnly");
   if (options.secure) parts.push("Secure");
   if (options.sameSite) parts.push(`SameSite=${options.sameSite}`);
   if (options.maxAge !== undefined) parts.push(`Max-Age=${options.maxAge}`);
   if (options.expires) parts.push(`Expires=${options.expires.toUTCString()}`);
-  if (options.path) parts.push(`Path=${options.path}`);
-  if (options.domain) parts.push(`Domain=${options.domain}`);
+  if (options.path) parts.push(`Path=${sanitizeCookieToken(options.path)}`);
+  if (options.domain) parts.push(`Domain=${sanitizeCookieToken(options.domain)}`);
   return parts.join("; ");
 }
 
@@ -267,24 +271,32 @@ export class RequestContext {
 
 // --- ResponseBuilder: small helpers for consistent Web Responses ---
 
+function buildResponseHeaders(contentType: string, extra?: HeadersInit): Headers {
+  const headers = new Headers(extra);
+  if (!headers.has("Content-Type")) {
+    headers.set("Content-Type", contentType);
+  }
+  return headers;
+}
+
 export function htmlResponse(body: string, status = 200, headers?: HeadersInit): Response {
   return new Response(body, {
     status,
-    headers: { "Content-Type": "text/html; charset=utf-8", ...headers as Record<string, string> },
+    headers: buildResponseHeaders("text/html; charset=utf-8", headers),
   });
 }
 
 export function jsonResponse(data: unknown, status = 200, headers?: HeadersInit): Response {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json; charset=utf-8", ...headers as Record<string, string> },
+    headers: buildResponseHeaders("application/json; charset=utf-8", headers),
   });
 }
 
 export function textResponse(body: string, status = 200, headers?: HeadersInit): Response {
   return new Response(body, {
     status,
-    headers: { "Content-Type": "text/plain; charset=utf-8", ...headers as Record<string, string> },
+    headers: buildResponseHeaders("text/plain; charset=utf-8", headers),
   });
 }
 
@@ -328,6 +340,7 @@ export function guessContentType(filePath: string): string {
 
 import { readFile, stat } from "node:fs/promises";
 import { createHash } from "node:crypto";
+import { basename } from "node:path";
 import { resolveStaticFile } from "./static.js";
 
 /**
@@ -354,15 +367,38 @@ export async function serveStaticFile(
   const filePath = await resolveStaticFile(root, pathname);
   if (!filePath) return null;
   try {
-    const [data, stats] = await Promise.all([
-      readFile(filePath),
-      stat(filePath),
-    ]);
-
+    const stats = await stat(filePath);
     const contentType = guessContentType(filePath);
-    const etag = `"${createHash("sha1").update(data).digest("hex").slice(0, 16)}"`;
     const lastModified = stats.mtime.toUTCString();
     const isHead = request?.method === "HEAD";
+    const baseName = basename(filePath);
+    const isHashed = /(?:[a-f0-9]{8,}|[-.](?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{8,})\.(js|mjs|css|woff2?|wasm|png|jpg|jpeg|webp|avif|svg)$/i.test(baseName);
+    const cacheControl = isHashed
+      ? "public, max-age=31536000, immutable"
+      : "public, max-age=0, must-revalidate";
+
+    // Fast path for If-Modified-Since when If-None-Match is not present:
+    // avoid reading the file bytes into memory just to return 304.
+    const ifNoneMatch = request?.headers.get("If-None-Match");
+    const ifModifiedSince = request?.headers.get("If-Modified-Since");
+    if (!ifNoneMatch && ifModifiedSince) {
+      const since = Date.parse(ifModifiedSince);
+      if (!isNaN(since) && Math.floor(stats.mtime.getTime() / 1000) <= Math.floor(since / 1000)) {
+        return new Response(null, {
+          status: 304,
+          headers: {
+            "Content-Type": contentType,
+            "Content-Length": String(stats.size),
+            "Last-Modified": lastModified,
+            "Accept-Ranges": "bytes",
+            "Cache-Control": cacheControl,
+          },
+        });
+      }
+    }
+
+    const data = await readFile(filePath);
+    const etag = `"${createHash("sha1").update(data).digest("hex").slice(0, 16)}"`;
     const size = data.byteLength;
 
     const baseHeaders: Record<string, string> = {
@@ -371,22 +407,13 @@ export async function serveStaticFile(
       ETag: etag,
       "Last-Modified": lastModified,
       "Accept-Ranges": "bytes",
+      "Cache-Control": cacheControl,
     };
 
-    // Determine Cache-Control: hashed assets get immutable, others get a
-    // short revalidation window.
-    const baseName = filePath.split("/").pop() ?? "";
-    const isHashed = /[a-f0-9]{8,}\.(js|css|woff2?|wasm|png|jpg|jpeg|webp|avif|svg)$/i.test(baseName);
-    baseHeaders["Cache-Control"] = isHashed
-      ? "public, max-age=31536000, immutable"
-      : "public, max-age=0, must-revalidate";
-
     // Conditional requests (If-None-Match takes precedence).
-    const ifNoneMatch = request?.headers.get("If-None-Match");
     if (ifNoneMatch && etagListMatches(ifNoneMatch, etag)) {
       return new Response(null, { status: 304, headers: baseHeaders });
     }
-    const ifModifiedSince = request?.headers.get("If-Modified-Since");
     if (ifModifiedSince) {
       const since = Date.parse(ifModifiedSince);
       if (!isNaN(since) && Math.floor(stats.mtime.getTime() / 1000) <= Math.floor(since / 1000)) {

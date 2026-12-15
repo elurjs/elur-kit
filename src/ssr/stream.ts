@@ -123,6 +123,7 @@ export interface RenderPageBodyOptions {
   actions?: Record<string, string[]>;
   importer?: (path: string) => Promise<unknown>;
   request?: Request;
+  locals?: Record<string, unknown>;
 }
 
 export interface RenderPageBodyResult {
@@ -163,7 +164,7 @@ export class RouteNotFoundError extends Error {
  * to inject the real content into the shell.
  */
 export async function renderPageBody(options: RenderPageBodyOptions): Promise<RenderPageBodyResult> {
-  const { routes, pathname, searchParams, config, actions, importer = defaultImport, request } = options;
+  const { routes, pathname, searchParams, config, actions, importer = defaultImport, request, locals } = options;
   const match = matchRoute(pathname, routes.pages);
   if (!match) {
     throw new RouteNotFoundError(pathname);
@@ -177,6 +178,7 @@ export async function renderPageBody(options: RenderPageBodyOptions): Promise<Re
     actions,
     importer,
     request,
+    locals,
   });
 
   // If a loader threw a Response (redirect, 404, etc.), propagate it (A-22).

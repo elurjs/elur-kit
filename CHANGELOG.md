@@ -5,6 +5,102 @@ All notable changes to Elur Kit are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.0]
+
+### Added
+
+- **Automatic client entry cache-busting** — `buildClientBundle` now emits
+  content-hashed filenames (`entry-client-[hash].js`, `router-[hash].js`,
+  `chunks/[name]-[hash].js`) by default and writes `_elur/client-manifest.json`.
+  Custom `vite.client.config.*` builds that emit unhashed filenames
+  automatically receive a `?v=<sha256-8>` query hash (detected from the
+  effective rollup output pattern, so `[hash]`-patterned filenames never get
+  a redundant query suffix). `elur-kit build` builds
+  the client bundle before rendering static HTML, and `preview`, `start`, `dev`,
+  and all four deployment adapters (`node`, `bun`, `vercel`, `netlify`) read
+  `client-manifest.json` so redeploys never serve stale client JS.
+- **`streamBoundary()` `ELUR_RENDER_PROTOCOL` support** — works directly with
+  DOM-free `@elurjs/core/server` rendering.
+- **Per-request CSP nonces** — `createWebHandler` generates a fresh base64 nonce
+  per request when `contentSecurityPolicy` references `nonce`, and
+  `buildSecurityHeaders` replaces `'nonce'` cleanly without double quotes.
+
+### Security
+
+- **Middleware enforcement on internal endpoints** — `/__elur-js/render` and
+  `/__elur-js/actions` now run user middleware against the target page scope,
+  closing the auth-bypass vector, and propagate `locals` into `page.data.ts`,
+  `layout.data.ts`, `generateMetadata`, and `defineAction()`.
+- **Fail-loud middleware loading** — `loadMiddleware()` checks file existence
+  first so a broken import inside an existing `src/middleware.ts` is no longer
+  silently mistaken for "no middleware".
+- **Server action hardening** — enforced `bodyLimit` on chunked
+  `multipart/form-data` streams and Node HTTP readers (`readNodeRequestBody` /
+  `PayloadTooLargeError`), blocked open redirects (`https://evil.com`,
+  `//evil.com`, `javascript:`), blocked `__proto__`/`constructor`/`prototype`
+  prototype pollution in form/multipart parsing, preserved duplicate multipart
+  keys, and forwarded `security.allowedOrigins`/`strictOrigin`/`bodyLimit` from
+  config into `createWebHandler`, CLI, Vite dev, and adapters.
+- **Per-client `defineAction()` concurrency & idempotency** — `concurrency: "latest"`
+  and `"queue"` are scoped per client identity so concurrent users never abort
+  or block each other; added plain function `input` validators and
+  `idempotent` + `Idempotency-Key` deduplication.
+- **Streaming SSR XSS & error sanitization** — escaped `</script>` sequences
+  via `serializeData()`, blocked `javascript:`/`data:`/`vbscript:` redirect
+  schemes, and hid raw `err.message` in production streaming error chunks.
+- **Island `data-props` & `serializeData` escaping** — escaped `&` (`\u0026`)
+  in `data-props` and `>`, `&`, `\u2028`, `\u2029` in `serializeData()`.
+- **SSG path traversal validation** — `urlToFilePath()` rejects `..` segments
+  from `generateStaticParams()`.
+
+### Fixed
+
+- **Unified adapters on `createWebHandler`** — `node`, `bun`, `vercel`, and
+  `netlify` adapters now share a single `createWebHandler` entry with full
+  support for layout `slots`, `optionalCatchAll`, middleware, security headers,
+  action security, and client manifest URLs. Fixes the Node/Bun `POST /__elur-js/actions`
+  double body-consumption bug, stops clobbering existing `netlify.toml`, updates
+  Vercel default runtime to `nodejs22.x`, and replaces deprecated Vite 8
+  `inlineDynamicImports` with `codeSplitting: false`.
+- **Vite dev plugin parity** — forwards thrown `Response` objects from loaders,
+  supports dots in route params (e.g. `/users/john.doe`), runs middleware before
+  API/render/action/SSR routes with HMR reload for `src/middleware.ts`, and
+  uses binary-safe `readNodeRequestBody` + multi-cookie `sendWebResponse`.
+- **SSR & HTTP correctness** — AsyncLocalStorage-backed `isSSR()` for
+  concurrent renders, multi `Set-Cookie` preservation via `getSetCookie()`,
+  `clearActionErrorCookie` forwarding in `createWebHandler`, full `HeadersInit`
+  support in response helpers, route-group double-layout fix + `optionalCatchAll`
+  propagation, `transform-source.ts` `delta >= 2` relative import fix, and
+  passing `error` to `500.page.ts`.
+- **Client router & island hydration** — fixed query-string leakage across SPA
+  navigations, preserved explicit `canonical`/`og:url` metadata, escaped CSS
+  selectors, guarded `inFlightNavigation`, delegated prefetch events instead of
+  full-DOM `MutationObserver` rescans, guarded detached markers after async
+  `lazyIsland` loads, detected attribute/event SSR hydration markers, and
+  wrapped `freshMount` in `createRoot()`.
+- **ISR cache, images, frontmatter, redirects, routing, SSG & CLI** — included
+  query strings in ISR cache keys, added SWR single-flight deduplication,
+  serialized FS `_tag-index.json` updates, retained Redis/KV SWR entries past
+  `revalidate` (with KV `>= 60s` TTL clamp), fixed `cache.defaultRevalidate`
+  never applying to pages without an explicit `revalidate` export (latent ISR
+  miss), fixed lazy concurrency pooling in
+  `processImageBatch()`, hardened frontmatter parsing (CRLF, quoted commas,
+  single-pass unescaping, `__proto__` guard), merged all matching
+  `matchRouteHeaders` rules, supported `*` wildcard interpolation in
+  rewrites/redirects, replaced additive `matchRoute` specificity with cached
+  lexicographical segment ranking, reset `result.skipped` on second SSG image
+  pass, reused a single `createWebHandler` per CLI server, and fixed `check`
+  action count & `doctor` Node `>= 20.19.0` diagnostics.
+
+### Changed
+
+- `peerDependencies` & `devDependencies`: aligned `@elurjs/core` to `^4.1.0`.
+- `processImages` / `isSharpAvailable` (`src/image/pipeline.ts`) are now
+  deprecated thin wrappers over the hardened `processImageBatch` service,
+  gaining path containment, atomic writes, SHA-256 hashes and bounded
+  concurrency. Use `processImageBatch` / `createImageService` directly; the
+  legacy wrapper will be removed in the next major version.
+
 ## [2.6.1]
 
 ### Changed

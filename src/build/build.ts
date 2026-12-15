@@ -1,5 +1,5 @@
 import { cp, mkdir, stat, writeFile } from "node:fs/promises";
-import { join, dirname } from "node:path";
+import { join, dirname, resolve, sep } from "node:path";
 import { scanRoutes, type PageRoute, type ScannedRoutes } from "../router/route-scanner.js";
 import { scanIslands, type IslandModule } from "../island/scan.js";
 import { generateClientEntry } from "../island/generate-entry.js";
@@ -130,8 +130,18 @@ function urlToFilePath(outDir: string, urlPath: string): string {
     return join(outDir, "index.html");
   }
 
-  const segments = urlPath.slice(1).split("/");
-  return join(outDir, ...segments, "index.html");
+  const segments = urlPath.slice(1).split("/").filter(Boolean);
+  for (const seg of segments) {
+    if (seg === "." || seg === ".." || seg.includes("\\") || seg.includes("\0")) {
+      throw new Error(`[elur-kit] Unsafe static route path "${urlPath}": traversal segments are not allowed.`);
+    }
+  }
+  const absOut = resolve(outDir);
+  const target = resolve(absOut, ...segments, "index.html");
+  if (target !== absOut && !target.startsWith(absOut + sep)) {
+    throw new Error(`[elur-kit] Unsafe static route path "${urlPath}": escapes output directory.`);
+  }
+  return target;
 }
 
 function isDynamic(path: string): boolean {
@@ -291,6 +301,7 @@ export async function build(config: BuildConfig): Promise<BuildResult> {
       // Re-render all pages with the manifest so image() emits <picture>.
       result.pages = 0;
       result.files = [];
+      result.skipped = [];
       for (const route of routes.pages) {
         if (!isDynamic(route.path)) {
           const filePath = await buildPage(config, route, publicActions);

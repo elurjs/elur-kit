@@ -31,7 +31,7 @@ export {
 } from "./handler.js";
 
 export { resolveStaticFile } from "./static.js";
-export { incomingMessageToRequest, sendWebResponse } from "./node-http.js";
+export { incomingMessageToRequest, readNodeRequestBody, PayloadTooLargeError, sendWebResponse } from "./node-http.js";
 export {
   buildSecurityHeaders,
   applySecurityHeaders,

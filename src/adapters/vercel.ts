@@ -65,8 +65,8 @@ export const vercelAdapter: Adapter = {
         rollupOptions: {
           external: [],
           output: {
-            inlineDynamicImports: true,
-          },
+            codeSplitting: false,
+          } as Record<string, unknown>,
         },
       },
     });
@@ -86,7 +86,7 @@ export const vercelAdapter: Adapter = {
       join(functionsDir, ".vc-config.json"),
       JSON.stringify(
         {
-          runtime: "nodejs20.x",
+          runtime: options.runtime ?? "nodejs22.x",
           handler: "index.js",
           launcherType: "Nodejs",
           shouldAddHelpers: true,
